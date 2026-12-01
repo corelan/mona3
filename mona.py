@@ -14635,6 +14635,75 @@ def normalizeHexBytesArg(pattern):
 
 	return txt
 
+def hasExplicitByteNotation(pattern):
+	"""
+	Checks if a search pattern spells out bytes instead of being a plain string.
+
+	A bare run of hex digits is ambiguous: 'Aa0Aa1' is a piece of text (as used in
+	cyclic patterns) as well as the byte sequence aa 0a a1. Only treat such a pattern
+	as bytes when the user spelled the bytes out:
+	  - '\\x41\\x42\\x43'        (escaped bytes)
+	  - '0x41,0x42,0x43'        (0x-prefixed bytes)
+	  - '41 42 43' / '41,42,43' (hex pairs with separators)
+	  - b'ABC'                  (python bytes literal)
+
+	Arguments:
+	pattern - the search pattern
+
+	Return:
+	True if the pattern uses explicit byte notation, False otherwise
+	"""
+	txt = _to_text(pattern) if pattern is not None else ""
+	txt = txt.strip()
+	if txt == "":
+		return False
+	if len(txt) >= 2 and txt[0] in ("b", "B") and txt[1] in ("'", '"'):
+		return True
+	if re.search(r"(?i)\\x|0x", txt):
+		return True
+	if re.search(r"[\s,]", txt):
+		return True
+	return False
+
+def resolveFindPatternType(pattern, ftype):
+	"""
+	Determines how the find command should search, when no type was specified.
+
+	A bare run of hex digits is ambiguous: 'Aa0Aa1' is a cyclic-pattern fragment as
+	much as it is the byte sequence aa 0a a1. Only switch to a binary search when
+	the bytes are spelled out (\\xNN, 0xNN, or pairs separated by spaces or commas).
+	A bare hex word stays a text search, -type bin searches the bytes instead.
+	A single 0x value ('0x41414141') is left to findPattern, which treats it as a pointer.
+
+	Arguments:
+	pattern - the search pattern
+	ftype - the type specified by the user ('' if not specified)
+
+	Return:
+	tuple (ftype, pattern, note), note is an informational message when a bare hex
+	pattern is searched as text, empty otherwise
+	"""
+	if ftype != "":
+		return ftype, pattern, ""
+	note = ""
+	pattern_text = _to_text(pattern) if pattern is not None else ""
+	normalized_pattern = normalizeHexBytesArg(pattern)
+	single_hex_value = re.match(r"(?i)^0x[0-9a-f]+$", pattern_text.strip()) is not None
+	if hasExplicitByteNotation(pattern) and not single_hex_value:
+		if normalized_pattern not in [None, ""]:
+			ftype = "bin"
+			pattern = "\\x" + "\\x".join([
+				normalized_pattern.lower()[index:index + 2]
+				for index in range(0, len(normalized_pattern), 2)
+			])
+	elif normalized_pattern not in [None, ""] and not single_hex_value:
+		note = "    - Pattern looks like hex bytes, searching as text (use -type bin to search for %s)" % (
+			"\\x" + "\\x".join([
+				normalized_pattern.lower()[index:index + 2]
+				for index in range(0, len(normalized_pattern), 2)
+			]))
+	return ftype, pattern, note
+
 def cleanHex(input_string):
 	if isinstance(input_string, bool):
 		return ""
@@ -39269,14 +39338,9 @@ def procFind(args):
 				dbg.log("Unable to find/read file %s" % filename,highlight=1)
 				return
 	if ftype == "":
-		if not pattern.strip().lower().startswith("0x"):
-			normalized_pattern = normalizeHexBytesArg(pattern)
-			if normalized_pattern not in [None, ""]:
-				ftype = "bin"
-				pattern = "\\x" + "\\x".join([
-					normalized_pattern[index:index + 2]
-					for index in range(0, len(normalized_pattern), 2)
-				])
+		ftype, pattern, patternnote = resolveFindPatternType(pattern, ftype)
+		if patternnote != "":
+			dbg.log(patternnote)
 	elif ftype == "bin" and ".." not in pattern:
 		normalized_pattern = normalizeHexBytesArg(pattern)
 		if normalized_pattern is None or normalized_pattern == "":
@@ -57795,8 +57859,9 @@ Optional arguments:
 
 Mandatory argument : -s <pattern> : the sequence to search for. If you specified type 'file', then use -s to specify the file.
 This file needs to be a file created with mona.py, containing pointers at the begin of each line.
-Even-length hexadecimal byte pairs are detected as binary automatically. Separate pairs with spaces or commas if desired.
-Use -type asc to search hex-looking characters as literal text.
+The pattern is searched as literal text unless the bytes are spelled out: \x41\x42\x43, 0x41,0x42,0x43,
+41 42 43 or 41,42,43. A bare hex word such as Aa0Aa1 is searched as text.
+Use -type bin to search a bare hex word (414243) as bytes.
 
 Optional arguments:
     -type <type>    : Type of pattern to search for : bin,asc,ptr,instr,file
