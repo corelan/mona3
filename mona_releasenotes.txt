@@ -1,3 +1,20 @@
+[mona 3.0.3042]
+- Update revision (mona: 3042)
+apl3b:
+  - <link cmd="https://github.com/corelan/mona3/commit/fea09b0">fea09b0</link> Hpa structures (#81)
+  - <link cmd="https://github.com/corelan/mona3/commit/e36018b">e36018b</link> Initial HPA implementation, plugging of old commands into the new model (#80)
+corelanc0d3r:
+  - <link cmd="https://github.com/corelan/mona3/commit/35afadf">35afadf</link> Fix find treating hex-looking text as binary
+  - <link cmd="https://github.com/corelan/mona3/commit/9b85113">9b85113</link> improve findwild wildcard searches
+  - <link cmd="https://github.com/corelan/mona3/commit/8606c5d">8606c5d</link> Enhance find and findwild byte patterns
+  - <link cmd="https://github.com/corelan/mona3/commit/ec9d519">ec9d519</link> Merge branch 'main' of https://github.com/corelan/mona3
+  - <link cmd="https://github.com/corelan/mona3/commit/50d3f1c">50d3f1c</link> add windbg module name to file output
+  - <link cmd="https://github.com/corelan/mona3/commit/f176f14">f176f14</link> Fix module enumeration: skip unloaded modules, disambiguate stem collisions, consistent table counts
+  - <link cmd="https://github.com/corelan/mona3/commit/4cbca51">4cbca51</link> Add windbg-normalized module name to MnModule
+github-actions[bot]:
+  - <link cmd="https://github.com/corelan/mona3/commit/948c114">948c114</link> Update revision (mona: 3041, windbglib: 3017)
+  - <link cmd="https://github.com/corelan/mona3/commit/f1131a7">f1131a7</link> Update revision (mona: 3040, windbglib: 3016)
+
 [mona 3.0.3041]
 - Update revision (mona: 3041, windbglib: 3017)
 apl3b:
@@ -178,25 +195,6 @@ github-actions[bot]:
   - <link cmd="https://github.com/corelan/mona3/commit/69a1b99">69a1b99</link> Update revision (mona: 3031)
   - <link cmd="https://github.com/corelan/mona3/commit/aa02835">aa02835</link> Update revision (mona: 3030)
   - <link cmd="https://github.com/corelan/mona3/commit/50ba876">50ba876</link> Update revision (mona: 3029)
-
-[mona 3.0.3031]
-- Update revision (mona: 3031)
-apl3b:
-  - <link cmd="https://github.com/corelan/mona3/commit/4fec9cc">4fec9cc</link> Work on dumpobj and dumplog (#75)
-  - <link cmd="https://github.com/corelan/mona3/commit/23de543">23de543</link> Add new command heap -chunks -extend (#74)
-  - <link cmd="https://github.com/corelan/mona3/commit/f9aff07">f9aff07</link> Chunk view improvement (#72)
-corelanc0d3r:
-  - <link cmd="https://github.com/corelan/mona3/commit/6b3d5f3">6b3d5f3</link> error handling fix
-  - <link cmd="https://github.com/corelan/mona3/commit/c985a80">c985a80</link> Merge branch 'main' of https://github.com/corelan/mona3
-  - <link cmd="https://github.com/corelan/mona3/commit/5727681">5727681</link> fix error finding modules
-  - <link cmd="https://github.com/corelan/mona3/commit/bc809fc">bc809fc</link> Merge branch 'main' of https://github.com/corelan/mona3
-  - <link cmd="https://github.com/corelan/mona3/commit/5430832">5430832</link> fix findmsp issue inside the ai routine
-  - <link cmd="https://github.com/corelan/mona3/commit/8f8a26c">8f8a26c</link> give mona stacks an output file as well
-  - <link cmd="https://github.com/corelan/mona3/commit/9ab8c54">9ab8c54</link> bugfix in cleanHex
-github-actions[bot]:
-  - <link cmd="https://github.com/corelan/mona3/commit/aa02835">aa02835</link> Update revision (mona: 3030)
-  - <link cmd="https://github.com/corelan/mona3/commit/50ba876">50ba876</link> Update revision (mona: 3029)
-  - <link cmd="https://github.com/corelan/mona3/commit/8f13946">8f13946</link> Update revision - heap improvements (mona: 3028)
 
 [windbglib 3.0.3015]
 - Update revision (mona: 3026, windbglib: 3015)
