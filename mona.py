@@ -22926,11 +22926,12 @@ class MnDphHeapRoot(object):
 		"DelayFreeListLookup": (0x2c8, 0x578),   # PVOID[257]
 		"HeapCritSectionStorage": (0x6cc, 0xd80),  # the heap lock (HeapCritSect points here)
 	}
+	# sizeof(_DPH_HEAP_ROOT), the same on every Win10/11 verifier.dll.
 	_SIZE = (0x6e8, 0xdb0)
 	SPECIALIZED_FREE_LISTS = 64
 	DELAY_FREE_LOOKUP = 257
-	# Node pool size. Records are carved from a pool one page at a time; the first pool starts at
-	# the root and shares its page.
+	# Node pool size. Records are carved from a pool one page at a time (78 / 39 per page); the
+	# first pool starts at the root and shares its page (44 / 5 records after the root).
 	_NODE_POOL_SIZE = (0x4000, 0x68000)
 
 	# Field names in offset order, (name, x86, x64, "L" for a _LIST_ENTRY): names the field an -a
@@ -23422,16 +23423,24 @@ class MnDphHeapRoot(object):
 		self._normal_blocks = blocks
 		return blocks
 
+	def getEvictedBlocks(self):
+		"""Blocks on LookasideList: freed, evicted from the quarantine, not yet handed out."""
+		try:
+			return [n for n in self.getLookasideBlocks() if n.isEvicted]
+		except Exception as e:
+			mndbg.dbgp("MnDphHeapRoot.getEvictedBlocks: %s" % str(e), errormode=False)
+			return []
+
+	def getTrackedBlocks(self):
+		"""Every full block the root tracks: busy, quarantined and evicted."""
+		return self.getBusyNodes() + self.getDelayFreeNodes() + self.getEvictedBlocks()
+
 	def findNodeForAddress(self, addr):
-		"""Block (busy or quarantined) whose reservation contains *addr*, or None. bisect over
-		spans built once per root, so a lookup does not re-walk the tree."""
+		"""Block (busy, quarantined or evicted) whose reservation contains *addr*, or None. bisect
+		over spans built once per root, so a lookup does not re-walk the lists."""
 		if getattr(self, "_span_index", None) is None:
 			spans = []
-			for node in self.getBusyNodes():
-				start, end = node.getSpan()
-				if start and end > start:
-					spans.append((start, end, node))
-			for node in self.getDelayFreeNodes():
+			for node in self.getTrackedBlocks():
 				start, end = node.getSpan()
 				if start and end > start:
 					spans.append((start, end, node))
@@ -23448,12 +23457,11 @@ class MnDphHeapRoot(object):
 		return None
 
 	def findNodeByRecord(self, addr):
-		"""Block whose _DPH_HEAP_BLOCK record contains *addr*, busy or quarantined, or None. The
-		records live in node pools inside the page heap's own reservation, apart from the user
-		allocations findNodeForAddress() covers."""
+		"""Block whose _DPH_HEAP_BLOCK record contains *addr*, busy, quarantined or evicted, or
+		None. The records live in node pools inside the page heap's own reservation, apart from the
+		user allocations findNodeForAddress() covers."""
 		if getattr(self, "_record_index", None) is None:
-			recs = sorted(((n.address, n) for n in self.getBusyNodes() + self.getDelayFreeNodes()),
-			              key=lambda t: t[0])
+			recs = sorted(((n.address, n) for n in self.getTrackedBlocks()), key=lambda t: t[0])
 			self._record_index = recs
 			self._record_starts = [t[0] for t in recs]
 		if not self._record_starts:
@@ -23548,6 +23556,8 @@ class MnDphHeapBlock(object):
 		# Starting guess from whichever walk produced this record (AVL vs delay-free queue);
 		# replaced below by the record's own Flags when they are readable.
 		self.isQuarantined = quarantined
+		# Freed, evicted from the quarantine onto LookasideList, and waiting to be handed out.
+		self.isEvicted = False
 		self.corrupted = False
 		self.corruption_reason = ""
 		self._chunk = None
@@ -23575,6 +23585,9 @@ class MnDphHeapBlock(object):
 				self.isQuarantined = True
 			elif self.Flags & self._FLAG_BUSY:
 				self.isQuarantined = False
+			elif self.Flags & self._FLAG_LOOKASIDE:
+				self.isQuarantined = False
+				self.isEvicted = True
 		except Exception as e:
 			self.corrupted = True
 			self.corruption_reason = "Failed to read _DPH_HEAP_BLOCK at %s: %s" % (
@@ -23583,6 +23596,12 @@ class MnDphHeapBlock(object):
 			self.pUserAllocation = self.pVirtualBlock = 0
 			self.nVirtualBlockSize = self.nUserRequestedSize = 0
 			self.StackTrace = self.Flags = 0
+
+	@property
+	def isFreed(self):
+		"""Freed by the application and still held by the engine, in the quarantine or on the reuse
+		list. Its pages are no-access either way."""
+		return self.isQuarantined or self.isEvicted
 
 	def _field(self, name):
 		"""Pointer-sized field from the cached buffer, or None when the offset is unknown here."""
@@ -23619,11 +23638,12 @@ class MnDphHeapBlock(object):
 		return tid or None
 
 	def getFreeStackTrace(self):
-		"""Free-time trace handle for a quarantined block, or None.
+		"""Free-time trace handle for a freed block, or None.
 
 		The free path records it into the SAME slot as the allocation trace, gated on ExtraFlags
-		bit 0x02, so a freed block has a free trace and no allocation trace."""
-		if not self.isQuarantined:
+		bit 0x02, so a freed block has a free trace and no allocation trace. Eviction onto the
+		reuse list releases it."""
+		if not self.isFreed:
 			return None
 		return self.StackTrace or None
 
@@ -23632,7 +23652,7 @@ class MnDphHeapBlock(object):
 
 		None once the block is freed: the free path overwrites this slot with the free trace
 		(see getFreeStackTrace), so the allocation trace is simply gone after a free."""
-		if self.isQuarantined:
+		if self.isFreed:
 			return None
 		return self.StackTrace or None
 
@@ -23953,8 +23973,9 @@ class MnDphStructureIndex(MnStructureIndex):
 	  reservations .......... every range on VirtualStorageList
 	  node pools ............ the regions the _DPH_HEAP_BLOCK records are carved from
 	  nodes ................. every record that describes no block (unused, reservation, free
-	                          range, reuse pool, spare), and each free range
-	A busy or freed block's record belongs to that block's chunk view and is not an entry.
+	                          range, spare), and each free range
+	A busy, quarantined or evicted block's record belongs to that block's chunk view and is not
+	an entry.
 
 	The records come from the root's lists (busy table, delay queue, VirtualStorageList,
 	UnusedNodeList, GeneralizedFreeList, SpecializedFreeList[], LookasideList, NodeToAllocate);
@@ -23965,8 +23986,7 @@ class MnDphStructureIndex(MnStructureIndex):
 
 	# Role of a record -> the name of the +0 union member it is linked through.
 	_LINK_NAMES = {"unused": "UnusedListEntry", "reservation": "VirtualListEntry",
-	               "free range": "FreeListEntry", "reuse pool": "LookasideEntry",
-	               "spare": "TableLinks"}
+	               "free range": "FreeListEntry", "spare": "TableLinks"}
 	_ROLE_ORDER = ("busy", "free", "reuse pool", "reservation", "unused", "free range", "spare")
 	# _RTL_CRITICAL_SECTION fields worth reporting, and its size.
 	_CS_FIELDS = (("LockCount", 0x04, 0x08), ("RecursionCount", 0x08, 0x0c), ("OwningThread", 0x0c, 0x10))
@@ -24134,7 +24154,7 @@ class MnDphStructureIndex(MnStructureIndex):
 
 		guarded("busy", lambda: [put(n.address, "busy", n) for n in root.getBusyNodes()])
 		guarded("free", lambda: [put(n.address, "free", n) for n in root.getDelayFreeNodes()])
-		guarded("reuse pool", lambda: [put(n.address, "reuse pool", n) for n in root.getLookasideBlocks()])
+		guarded("reuse pool", lambda: [put(n.address, "reuse pool", n) for n in root.getEvictedBlocks()])
 
 		def vs():
 			self.vs_nodes = sorted(root.getVirtualStorageNodes(), key=lambda n: n.pVirtualBlock)
@@ -24215,7 +24235,7 @@ class MnDphStructureIndex(MnStructureIndex):
 		node_size = self.root.BLOCK_CLASS.size()
 		layout = self.root.BLOCK_CLASS._LAYOUT
 		for addr, role in self.roles.items():
-			if role in ("busy", "free"):
+			if role in ("busy", "free", "reuse pool"):
 				continue           # part of the block's chunk view
 			node = self.records[addr]
 
@@ -24229,9 +24249,6 @@ class MnDphStructureIndex(MnStructureIndex):
 				elif role == "free range":
 					out += [("Free Range", span), ("Range Size", _sizeText(node.nVirtualBlockSize)),
 					        ("List", self.free_lists.get(node.address, "?"))]
-				elif role == "reuse pool":
-					out += [("UserPtr", _ptrUpper(node.pUserAllocation)),
-					        ("UserSize", _sizeText(node.nUserRequestedSize)), ("Block", span)]
 				return out
 			self._add(addr, addr + node_size, "_DPH_HEAP_BLOCK", "%s node" % role,
 			          fields=node_fields, view="-pageheap")
@@ -24484,7 +24501,7 @@ class MnPageHeap(MnHeap):
 		if ranges:
 			return ranges
 		try:
-			for node in self.getRoot().getBusyNodes() + self.getRoot().getDelayFreeNodes():
+			for node in self.getRoot().getTrackedBlocks():
 				if node.pVirtualBlock and node.nVirtualBlockSize:
 					ranges.append((node.pVirtualBlock, node.nVirtualBlockSize))
 		except Exception:
@@ -24527,7 +24544,7 @@ class MnPageHeap(MnHeap):
 				pass
 			info["record"] = True
 			info["verdict"] = "the _DPH_HEAP_BLOCK record (+0x%x) of the %s 0x%x-byte block at %s" % (
-				addr - rec.address, "freed" if rec.isQuarantined else "busy",
+				addr - rec.address, "freed" if rec.isFreed else "busy",
 				rec.nUserRequestedSize, _ptrUpper(rec.pUserAllocation))
 			return (ChunkParent.PAGEHEAP, info)
 
@@ -24618,8 +24635,8 @@ class MnPageHeap(MnHeap):
 		vstart, vend = node.getSpan()
 		guard = node.guardStart()
 		leading = node.getGuardSide() == "leading"
-		freed = node.isQuarantined
-		state = "freed (quarantined)" if freed else "busy"
+		freed = node.isFreed
+		state = ("freed (reuse pool)" if node.isEvicted else "freed (quarantined)") if freed else "busy"
 		hdr_addr = node.getBlockInformationAddress()
 		hdr_size = MnDphBlockInformation.size()
 
@@ -25287,7 +25304,8 @@ class MnNTLFHCrtZoneBase(object):
 
 class MnNTVistaLFHCrtZone(MnNTLFHCrtZoneBase):
 	"""Vista/7/8 _LFH_BLOCK_ZONE: bump allocator with FreePointer + Limit; a slot is occupied iff
-	  slot_addr < FreePointer.
+	  slot_addr < FreePointer. The stride is _LFH_HEAP.ZoneBlockSize, which equals
+	  sizeof(_HEAP_SUBSEGMENT).
  	"""
 
 	_offsets = {
@@ -25302,7 +25320,7 @@ class MnNTVistaLFHCrtZone(MnNTLFHCrtZoneBase):
 
 
 class MnNT10LFHCrtZone(MnNTLFHCrtZoneBase):
-	"""Win8.1/10/11 _LFH_BLOCK_ZONE."""
+	"""Win8.1/10/11 _LFH_BLOCK_ZONE: index allocator."""
 
 	_offsets = {
 		"ListEntry": (0x000, 0x000),
@@ -25310,9 +25328,9 @@ class MnNT10LFHCrtZone(MnNTLFHCrtZoneBase):
 	}
 
 	def slotCount(self):
-		"""Subsegment slots in a zone: 25 on x86, 15 on x64. A zone is a 0x3F8 / 0x3F0-byte
-		heap-internal allocation. NextIndex is the next slot to hand out and keeps counting once
-		the zone is full."""
+		"""Subsegment slots in a zone: 25 on x86, 15 on x64, on every build from Win8.1 on. A zone
+		is a 0x3F8 / 0x3F0-byte heap-internal allocation. NextIndex is the next slot to hand out
+		and keeps counting once the zone is full."""
 		return archValue(25, 15)
 
 	def nextIndex(self):
@@ -26436,8 +26454,8 @@ class ChunkState:
 	          subsegment's DelayFreeList. A classic use-after-free-window indicator; reported as a
 	          distinct state, NOT folded into FREE. Vista/7 have no DelayFreeList.
 	QUARANTINED - Page heap only: freed by the application but NOT released -- the block sits in
-	          the engine's delay-free queue with its pages made no-access, so any use-after-free
-	          touch faults immediately. Distinct from FREE (the memory is not reusable yet) and
+	          the engine's delay-free queue, or once evicted from it on the reuse list, with its
+	          pages made no-access, so any use-after-free touch faults immediately. Distinct from FREE (the memory is not reusable yet) and
 	          from DELAYED (which LFH counts as busy); its user data is unreadable by design.
 	UNKNOWN - State could not be determined key-free (e.g. Win8+ subsegment whose BusyBitmap is
 	          unreadable). Reported rather than guessed, so it is never silently mislabeled BUSY/FREE.
@@ -28300,7 +28318,7 @@ class MnDphChunk(MnChunk):
 		span_end = node.guardStart() if not node.getGuardSide() == "leading" else (user + req)
 		total = span_end - chunkptr if span_end > chunkptr else (hdr_size + req)
 		size_units = (total + HEAPGRANULARITY - 1) // HEAPGRANULARITY if HEAPGRANULARITY else 0
-		busy = not node.isQuarantined
+		busy = not node.isFreed
 		heapbase = 0
 		try:
 			if node.root is not None and node.root.heap is not None:
@@ -28374,7 +28392,7 @@ class MnDphChunk(MnChunk):
 	def getState(self):
 		"""BUSY, or QUARANTINED for a block the app freed that has not been released yet."""
 		node = getattr(self, "node", None)
-		if node is not None and node.isQuarantined:
+		if node is not None and node.isFreed:
 			return ChunkState.QUARANTINED
 		# Light blocks have no record; their stamps carry the state instead.
 		hdr = getattr(self, "light_header", None)
@@ -28393,10 +28411,10 @@ class MnDphChunk(MnChunk):
 
 	@property
 	def data(self):
-		"""User bytes, or None. None for a quarantined block (pages are PAGE_NOACCESS) -- by
-		design, not failure; do not read it as "empty chunk"."""
+		"""User bytes, or None. None for a freed block (pages are PAGE_NOACCESS) -- by design, not
+		failure; do not read it as "empty chunk"."""
 		node = getattr(self, "node", None)
-		if node is not None and node.isQuarantined:
+		if node is not None and node.isFreed:
 			return None
 		return MnChunk.data.fget(self)
 
@@ -41054,8 +41072,8 @@ def _infoContentLines(address, heap_ctx):
 	lines = ["", "[+] Content:"]
 	chunk = (heap_ctx or {}).get("state_chunk")
 	if isinstance(chunk, MnChunk):
-		if _isPageHeapChunk(chunk) and chunk.node.isQuarantined:
-			lines.append("    (not readable: a quarantined block's pages are no-access)")
+		if _isPageHeapChunk(chunk) and chunk.node.isFreed:
+			lines.append("    " + _phNoAccessText(chunk.node))
 			return lines
 		try:
 			found, _m = _heapChunkContentLines(chunk, minstringlen=8)
@@ -49211,21 +49229,32 @@ def _phBlockChecks(chunk):
 	return lines
 
 
-# How a freed full page-heap block's state reads: it is free, and held in the quarantine.
+# How a freed full page-heap block's state reads: it is free, and held in the quarantine or, once
+# evicted, on the reuse list.
 _PH_STATE_QUARANTINED = "FREE [QUARANTINED]"
+_PH_STATE_REUSE_POOL = "FREE [REUSE POOL]"
+
+
+def _phNoAccessText(node):
+	"""Why a freed full block's data cannot be shown."""
+	return "(not readable: a %s block's pages are no-access)" % (
+		"reuse-pool" if node.isEvicted else "quarantined")
 
 
 def _phNodeStateText(node):
 	"""Display state of a full page-heap block record."""
+	if node.isEvicted:
+		return _PH_STATE_REUSE_POOL
 	return _PH_STATE_QUARANTINED if node.isQuarantined else ChunkState.BUSY.upper()
 
 
 def _chunkStateText(chunk):
-	"""Display state of any chunk. A freed full page-heap block reads FREE [QUARANTINED]; every
-	other chunk shows its state as is."""
+	"""Display state of any chunk. A freed full page-heap block reads FREE [QUARANTINED] or FREE
+	[REUSE POOL]; every other chunk shows its state as is."""
 	state = chunk.getState()
-	if state == ChunkState.QUARANTINED and getattr(chunk, "node", None) is not None:
-		return _PH_STATE_QUARANTINED
+	node = getattr(chunk, "node", None)
+	if state == ChunkState.QUARANTINED and node is not None:
+		return _phNodeStateText(node)
 	return state.upper()
 
 
@@ -52619,8 +52648,7 @@ def _renderPageHeapNeighbours(node, root, neighbour_count=1, indent="      "):
 	"""Prev / -> / Next blocks by address among every full block of the heap, busy or freed."""
 	lines = ["%sNeighbours:" % indent]
 	try:
-		nodes = sorted(root.getBusyNodes() + root.getDelayFreeNodes(),
-		               key=lambda n: n.pVirtualBlock)
+		nodes = sorted(root.getTrackedBlocks(), key=lambda n: n.pVirtualBlock)
 	except Exception:
 		return lines
 	pos = next((i for i, n in enumerate(nodes) if n.address == node.address), None)
@@ -52677,7 +52705,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 	node = chunk.node
 	root = node.root
 	g = _phBlockGeometry(node)
-	freed = node.isQuarantined
+	freed = node.isFreed
 	lines = []
 
 	def field(name, value):
@@ -52690,7 +52718,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 	state = chunk.getState()
 	field("State", _chunkStateText(chunk))
 	field("Flags", "0x%08x [%s]" % (node.Flags, _phFlagNames(node.Flags, _DPH_BLOCK_FLAG_NAMES)))
-	if freed:
+	if node.isQuarantined:
 		# A quarantined block also carries its delay-queue entry's flags -- a separate field,
 		# and where reuse-pool membership (Lookaside) is recorded.
 		ef = node.getDelayEntryFlags()
@@ -52705,7 +52733,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 		field("Tail (Data)", "%s (%s)" % (_ptrUpper(g["tail"]), _phTailData(g)))
 	vs = node.nVirtualBlockSize
 	field("Virt Size", "0x%x (%d)" % (vs, vs))
-	# The stamps live in the block header, which a quarantined block's no-access pages hide, so
+	# The stamps live in the block header, which a freed block's no-access pages hide, so
 	# they are shown only when the block is busy.
 	if not freed:
 		hdr = node.getBlockInformation()
@@ -52729,7 +52757,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 	elif handle:
 		field("Trace Entry", "%s (unresolved)" % _ptrUpper(handle))
 	else:
-		field("Trace Entry", _phNoTraceReason(root))
+		field("Trace Entry", _phNoTraceReason(root, node))
 	lines.append("")
 	if root is not None:
 		lines.extend(_renderPageHeapNeighbours(node, root, neighbour_count, indent=indent))
@@ -53233,13 +53261,13 @@ def _heapShowChunkView(mHeap, chunk, addr=None, data_mode="none", find=None, nei
 	else:
 		parent_details = _renderParentDetails(chunk, mHeap, neighbour_count)
 	show_data = data_mode != "none"
-	# A quarantined block's pages are no-access: there is no data to dump or analyse.
-	no_access = page_block and chunk.node.isQuarantined
+	# A freed block's pages are no-access: there is no data to dump or analyse.
+	no_access = page_block and chunk.node.isFreed
 	data_console = []
 	if show_data and no_access:
 		show_data = False
 		data_console = ["", "    " + "-" * 60, "", "    [ Data ]",
-		                "      (not readable: a quarantined block's pages are no-access)"]
+		                "      " + _phNoAccessText(chunk.node)]
 	elif show_data:
 		data_console = _renderDataSection(chunk, mHeap, max_bytes=0x200 if data_mode == "capped" else None)
 
@@ -53443,15 +53471,18 @@ def _heapShowChunksByAddress(mHeap, parent_filter=None, logfile=None, loghandle=
 	_heapLog("", logfile, loghandle)
 
 
-def _phNoTraceReason(root):
+def _phNoTraceReason(root, node=None):
 	"""Why a block has no trace entry. Capture is gated by ExtraFlags bit 0x2; with it set, a
 	missing entry means the block was allocated or freed before trace capture started -- the
-	earliest blocks of a process have none, and every later one does."""
+	earliest blocks of a process have none, and every later one does -- or, for a block on the
+	reuse list, that eviction released it."""
 	try:
 		if root is not None and not (root.ExtraFlags & 0x2):
 			return "(none: stack traces are off for this heap, ExtraFlags bit 0x2 clear)"
 	except Exception:
 		pass
+	if node is not None and node.isEvicted:
+		return "(none: released when the block left the quarantine for the reuse pool)"
 	return "(none recorded: this block predates stack-trace capture)"
 
 
@@ -57267,9 +57298,9 @@ def procDumpObj(args):
 					        "UserPtr %s, UserSize 0x%02x, %s" % (
 						_ptrUpper(node.address), _ptrUpper(heapaddy), _ptrUpper(addy), size,
 						_chunkStateText(chunkobj)))
-					if node.isQuarantined:
-						dbg.log("    Its pages are no-access while quarantined, so the user data "
-						        "reads as unreadable")
+					if node.isFreed:
+						dbg.log("    Its pages are no-access while %s, so the user data reads as "
+						        "unreadable" % ("in the reuse pool" if node.isEvicted else "quarantined"))
 					if size > 0x200:
 						dbg.log("    I'll only dump 0x200 bytes from the object, for performance reasons")
 						size = 0x200
