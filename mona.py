@@ -1141,6 +1141,13 @@ def clickListSegments(heapbase, displaytext=""):
 		return "<link cmd=\"%s\">%s</link>" % (cmd, displaytext)
 	return cmd
 
+def clickHeapView(heapbase, flags=""):
+	"""Clickable `!mona heap -hp <base> <flags>`: the heap view that lists a given structure."""
+	cmd = ("%s heap -hp %s %s" % (getAliasName(), _ptrUpper(heapbase), flags)).rstrip()
+	if mndbg.isWinDBG():
+		return "<link cmd=\"%s\">%s</link>" % (cmd, cmd)
+	return cmd
+
 def clickListFreeList(heapbase, displaytext=""):
 	"""Clickable link that lists the back-end free list of *heapbase*."""
 	cmd = "%s heap -hp %s -freelist" % (getAliasName(), _ptrUpper(heapbase))
@@ -16241,6 +16248,7 @@ class MnPEB:
 		self._heap_bases      = None
 		self._heap_tags       = None
 		self._ph_owners       = None
+		self._dph_list        = None
 		# Freed-block queue offsets, learned once per process (MnDphHeapRoot.calibrateDelayFree).
 		self.dphDelayCal      = None
 		self._lfh_key         = None
@@ -16683,10 +16691,34 @@ class MnPEB:
 				scan_only += 1
 				mndbg.dbgp("MnPEB.getHeapBases: heap %s found by region scan but not registered on "
 				           "a list mona reads" % (_ptrUpper(b)), errormode=False)
-			mndbg.dbgp("MnPEB.getHeapBases: %d peb, %d list (+%d dropped), %d scan-only, %d total" % (
-				len(peb_bases), len(list_bases), dropped, scan_only, len(bases)))
+			# 4. verifier's page-heap ring (_DPH_HEAP_ROOT.NextHeap): confirms the page heaps above
+			#    and adds the missing ones, tagged "dph".
+			seeds = []
+			for b in bases:
+				try:
+					if MnPageHeap.isPageHeapHandle(b):
+						seeds.append(b)
+				except Exception:
+					pass
+			dph = MnDphPageHeapList(seeds)
+			dph_only = 0
+			for b in dph.handles:
+				if b in tags:
+					continue
+				bases.append(b)
+				tags[b] = "dph"
+				dph_only += 1
+				mndbg.dbgp("MnPEB.getHeapBases: page heap %s found only on the DPH list" % (
+					_ptrUpper(b)), errormode=False)
+			for problem in dph.problems:
+				mndbg.dbgp("MnPEB.getHeapBases: DPH list: %s" % problem, errormode=False)
+			mndbg.dbgp("MnPEB.getHeapBases: %d peb, %d list (+%d dropped), %d scan-only, %d dph-only "
+			           "(%d on the DPH list), %d total" % (
+				len(peb_bases), len(list_bases), dropped, scan_only, dph_only, len(dph.handles),
+				len(bases)))
 			self._heap_bases = bases
 			self._heap_tags = tags
+			self._dph_list = dph
 		return self._heap_bases
 
 	def getPageHeapOwners(self):
@@ -16715,9 +16747,16 @@ class MnPEB:
 		"""The page-heap handle whose NormalHeap is *normal_base*, or None."""
 		return self.getPageHeapOwners().get(normal_base)
 
+	def getPageHeapList(self):
+		"""verifier's page-heap ring as walked by getHeapBases (an MnDphPageHeapList)."""
+		if self._heap_bases is None:
+			self.getHeapBases()
+		return self._dph_list
+
 	def getHeapTag(self, base):
-		"""Source tag for a heap base: "peb" (PEB.ProcessHeaps array) or "scan" (found only via the
-		private heap list or the region scan). None if *base* is not a known process heap."""
+		"""Source tag for a heap base: "peb" (PEB.ProcessHeaps array), "scan" (found via the private
+		heap list or the region scan) or "dph" (found only on verifier's page-heap list). None if
+		*base* is not a known process heap."""
 		if self._heap_bases is None:
 			self.getHeapBases()
 		return self._heap_tags.get(base)
@@ -16871,7 +16910,8 @@ class MnPEB:
 				return None
 			addr = 0
 			try:
-				addr = dbg.getAddress("ntdll!RtlpLFHKey")
+				# windbglib's getAddress() takes "module.symbol"; "module!symbol" returns 0.
+				addr = dbg.getAddress("ntdll.RtlpLFHKey")
 			except Exception:
 				addr = 0
 			if not addr:
@@ -20828,6 +20868,517 @@ class MnHeap(object):
 		return results
 
 
+def _structSizeFromOffsets(offsets, last_width, align=1):
+	"""sizeof a structure modelled as an _offsets table {field: (x86, x64)}: the highest offset
+	plus the last field's width, rounded up to *align* (2 * pointer for one holding an
+	_SLIST_HEADER)."""
+	ai = MnPEB.getArch()
+	size = max(v[ai] for v in offsets.values()) + last_width
+	return (size + align - 1) // align * align
+
+
+def _sizeText(value):
+	"""A size as "0x.. (decimal)", the way the heap views print sizes."""
+	return "0x%x (%d)" % (value, value)
+
+
+class MnHeapStructure(object):
+	"""One entry of a heap's structure index (MnNTStructureIndex, MnDphStructureIndex): address
+	range, type, description and the fields to report.
+
+	precise   : True for a structure proper (header, descriptor, array): it answers before a chunk
+	            whose span covers it (a VA block's _HEAP_VIRTUAL_ALLOC_ENTRY lies in the VA chunk).
+	            False for a container (segment, heap-internal chunk, LFH reservation, UserBlocks,
+	            node pool, reservation): it answers only when nothing else covers the address.
+	elem_size : element size of an array (Buckets[], ListHints[], ...); elem_name names them.
+	fields    : fn(addr) -> [(label, text)], evaluated only when the structure is reported.
+	view      : the `heap` subcommand that lists the structure (e.g. "-lfh").
+	name      : its name in "Parent" rows (default: kind), e.g. "segment 3"."""
+
+	def __init__(self, start, end, kind, label, fields=None, precise=True, elem_size=0,
+	             elem_name="", view="", name=""):
+		self.start = start
+		self.end = end
+		self.kind = kind
+		self.name = name or kind
+		self.label = label
+		self._fields = fields
+		self.precise = precise
+		self.elem_size = elem_size
+		self.elem_name = elem_name
+		self.view = view
+
+	@property
+	def size(self):
+		return self.end - self.start
+
+	def contains(self, addr):
+		return self.start <= addr < self.end
+
+	def elementAt(self, addr):
+		"""Index of the array element holding *addr*, or None (not an array, or outside it)."""
+		if not self.elem_size or not self.contains(addr):
+			return None
+		return (addr - self.start) // self.elem_size
+
+	def fields(self, addr):
+		"""[(label, text)] for the report. A failing field source degrades to one note."""
+		if self._fields is None:
+			return []
+		try:
+			return list(self._fields(addr))
+		except Exception as e:
+			mndbg.dbgp("MnHeapStructure.fields(%s): %s" % (self.kind, str(e)), errormode=False)
+			return [("Details", "(unavailable: %s)" % str(e))]
+
+
+def _heapFlattenIntervals(entries):
+	"""Disjoint, address-sorted [(start, end, item)] from possibly nested [(start, end, item)]:
+	each piece maps to the smallest entry covering it (the innermost structure), so a lookup is
+	one bisect. Equal sizes keep the earlier entry."""
+	import heapq
+	if not entries:
+		return []
+	bounds = sorted(set([e[0] for e in entries] + [e[1] for e in entries]))
+	by_start = sorted(range(len(entries)), key=lambda i: entries[i][0])
+	active = []
+	pieces = []
+	j = 0
+	for k in range(len(bounds) - 1):
+		lo, hi = bounds[k], bounds[k + 1]
+		while j < len(by_start) and entries[by_start[j]][0] <= lo:
+			i = by_start[j]
+			start, end = entries[i][0], entries[i][1]
+			heapq.heappush(active, (end - start, i, end))
+			j += 1
+		while active and active[0][2] <= lo:
+			heapq.heappop(active)
+		if not active:
+			continue
+		item = entries[active[0][1]][2]
+		if pieces and pieces[-1][2] is item and pieces[-1][1] == lo:
+			pieces[-1] = (pieces[-1][0], hi, item)
+		else:
+			pieces.append((lo, hi, item))
+	return pieces
+
+
+class MnStructureIndex(object):
+	"""Address index of one heap's management structures (MnHeapStructure). Nested entries are
+	flattened into disjoint pieces naming the innermost structure, so find() is one bisect. Each
+	part is built under its own guard: a damaged structure loses only its own entries."""
+
+	def _build(self, parts):
+		for part in parts:
+			try:
+				part()
+			except Exception as e:
+				mndbg.dbgp("%s(0x%x): %s failed: %s" % (
+					self.__class__.__name__, self.heap.heapbase, part.__name__, str(e)), errormode=False)
+		self.pieces = _heapFlattenIntervals([(s.start, s.end, s) for s in self.entries])
+		self._starts = [p[0] for p in self.pieces]
+		mndbg.dbgp("%s(0x%x): %d structures, %d pieces" % (
+			self.__class__.__name__, self.heap.heapbase, len(self.entries), len(self.pieces)),
+			errormode=False)
+
+	def _add(self, start, end, kind, label, **kw):
+		if start and end > start:
+			self.entries.append(MnHeapStructure(start, end, kind, label, **kw))
+
+	def find(self, addr):
+		"""The innermost structure covering *addr*, or None."""
+		pos = bisect.bisect_right(self._starts, addr) - 1
+		if pos >= 0:
+			start, end, item = self.pieces[pos]
+			if start <= addr < end:
+				return item
+		return None
+
+	def containing(self, addr):
+		"""Every structure covering *addr*, innermost first."""
+		return sorted((s for s in self.entries if s.contains(addr)), key=lambda s: s.size)
+
+
+def _layoutFieldAt(layout, off, first_name=""):
+	"""The field of *layout* [(name, x86, x64, kind)] holding offset *off*, as "Name (+0x..)".
+	A _LIST_ENTRY (kind "L") adds .Flink / .Blink; *first_name* renames the +0 field (a union)."""
+	ai = MnPEB.getArch()
+	ptr = archValue(4, 8)
+	best = None
+	for name, o86, o64, kind in layout:
+		o = (o86, o64)[ai]
+		if o is None or o > off:
+			continue
+		if best is None or o >= best[1]:
+			best = (name, o, kind)
+	if best is None:
+		return "+0x%x" % off
+	name, o, kind = best
+	if o == 0 and first_name:
+		name = first_name
+	if kind == "L" and off - o < 2 * ptr:
+		name += ".Blink" if off - o >= ptr else ".Flink"
+	return "%s (+0x%x)" % (name, o)
+
+
+class MnNTStructureIndex(MnStructureIndex):
+	"""Address index of one NT heap's management structures, built from the walks the other views
+	use (cached by MnNTHeap.getStructureIndex):
+
+	  _HEAP header ............ the heap base up to the first segment's FirstEntry
+	  per segment ............. the segment, its _HEAP_SEGMENT header, its uncommitted ranges and
+	                            their _HEAP_UCR_DESCRIPTORs, and its heap-internal chunks
+	  VA blocks ............... each _HEAP_VIRTUAL_ALLOC_ENTRY (the part before its BusyBlock)
+	  BlocksIndex ............. every _HEAP_LIST_LOOKUP tier, its ListHints[] and ListsInUseUlong
+	  LFH ..................... its reservation, _LFH_HEAP, Buckets[], SegmentInfoArrays[],
+	                            AffinitizedInfoArrays[], _HEAP_LOCAL_DATA, every
+	                            _HEAP_LOCAL_SEGMENT_INFO, the subsegment zones, and every
+	                            _HEAP_SUBSEGMENT (working, retired, deleted) with its UserBlocks"""
+
+	_MAX_ARRAY = 0x10000           # sanity bound on an element count read from memory
+	_MAX_HEADER = 0x10000          # sanity bound on the _HEAP header region
+
+	def __init__(self, heap):
+		self.heap = heap
+		self.entries = []
+		self._internal = []        # sorted (start, end) of heap-internal chunks: the zone extents
+		self._build((self._addHeader, self._addSegments, self._addVABlocks, self._addBlocksIndex,
+		             self._addLFH))
+
+	def _internalEnd(self, addr):
+		"""End of the heap-internal chunk holding *addr*, or 0."""
+		pos = bisect.bisect_right(self._internal, (addr, float("inf"))) - 1
+		if pos >= 0 and self._internal[pos][0] <= addr < self._internal[pos][1]:
+			return self._internal[pos][1]
+		return 0
+
+	# -- the heap header ------------------------------------------------------------------------
+	def _addHeader(self):
+		heap = self.heap
+		hb = heap.heapbase
+		first = [s for s in heap.getSegments() if s.address == hb]
+		end = (first[0].FirstEntry if first else 0) or 0
+		if not (hb < end <= hb + self._MAX_HEADER):
+			end = hb + 0x1000      # the same fallback ownsAddress() uses
+
+		def fields(addr):
+			uses_lfh = getattr(heap, "usesLFH", lambda: False)()
+			fe = heap.getFrontEndHeap()
+			bi = heap.getBlockIndex()
+			return [
+				("Segments", "%d" % len(heap.getSegments())),
+				("FrontEndHeap", "%s%s" % (_ptrUpper(fe), " (LFH)" if fe and uses_lfh else "")),
+				("BlocksIndex", _ptrUpper(bi.address) if bi is not None else "(none)"),
+				("VABlocks", "%d" % len(heap.getVABlocks())),
+			]
+		self._add(hb, end, "_HEAP", "heap header", fields=fields)
+
+	# -- segments: header, uncommitted ranges, heap-internal chunks -----------------------------
+	def _addSegments(self):
+		heap = self.heap
+		ptr2 = archValue(8, 0x10)
+		for idx, seg in enumerate(heap.getSegments()):
+			if getattr(seg, "corrupted", False) or not seg.BaseAddress:
+				continue
+
+			def seg_fields(addr, seg=seg, idx=idx):
+				try:
+					top = seg._last_committed_entry()
+				except Exception:
+					top = seg.LastValidEntry
+				reserved = seg.NumberOfPages * 0x1000
+				uncommitted = seg.NumberOfUnCommittedPages * 0x1000
+				return [
+					("Segment Index", "%d" % idx),
+					("Segment Base", _ptrUpper(seg.BaseAddress)),
+					("Segment Top", _ptrUpper(top)),
+					("Last Valid Entry", _ptrUpper(seg.LastValidEntry)),
+					("Reserved", _sizeText(reserved)),
+					("Committed", _sizeText(reserved - uncommitted)),
+					("First Entry", _ptrUpper(seg.FirstEntry)),
+				]
+			self._add(seg.BaseAddress, seg.LastValidEntry, "segment", "segment %d" % idx,
+			          fields=seg_fields, precise=False, view="-segments", name="segment %d" % idx)
+			# Segment 0's header is the start of the _HEAP itself (see _addHeader).
+			if seg.address != heap.heapbase:
+				# seg.__class__: on py2, type() of a classic-class instance is "instance".
+				self._add(seg.address, seg.address + _structSizeFromOffsets(seg.__class__._offsets, ptr2),
+				          "_HEAP_SEGMENT", "segment %d header" % idx, fields=seg_fields,
+				          view="-segments")
+
+			# Uncommitted ranges: reserved, nothing committed behind them, so no chunk is there.
+			try:
+				ucrs = seg.getUCRDescriptors()
+			except Exception as e:
+				mndbg.dbgp("MnNTStructureIndex: UCRs of segment %d: %s" % (idx, str(e)), errormode=False)
+				ucrs = []
+			for ucr in ucrs:
+				def ucr_fields(addr, ucr=ucr, idx=idx):
+					return [
+						("Range", "%s - %s" % (_ptrUpper(ucr.address), _ptrUpper(ucr.end))),
+						("Range Size", _sizeText(ucr.size)),
+						("Segment Index", "%d" % idx),
+						("Descriptor", _ptrUpper(ucr.descriptor) if ucr.descriptor else "?"),
+					]
+				self._add(ucr.address, ucr.end, "UCR",
+				          "uncommitted range (segment %d)" % idx,
+				          fields=ucr_fields, view="-ucr")
+				if ucr.descriptor:
+					self._add(ucr.descriptor, ucr.descriptor + MnUCRDescriptor.descriptorSize(),
+					          "_HEAP_UCR_DESCRIPTOR",
+					          "UCR descriptor (segment %d)" % idx,
+					          fields=ucr_fields, view="-ucr")
+
+			# Heap-internal chunks: VirtualAlloc-flagged segment chunks holding ntdll metadata (LFH
+			# zones, UserBlocks, ...). The chunk views omit them.
+			for c in seg.getChunks(include_internal=True).values():
+				if "virtall" not in getHeapFlag(c.flag).lower():
+					continue
+				start, end = c.getSpan()
+				self._internal.append((start, end))
+
+				def int_fields(addr, c=c, idx=idx):
+					return [
+						("Chunk", _ptrUpper(c.chunkptr)),
+						("Chunk Size", _sizeText(c.size * HEAPGRANULARITY)),
+						("Segment Index", "%d" % idx),
+					]
+				self._add(start, end, "internal chunk",
+				          "internal chunk", fields=int_fields, precise=False, view="-chunks -extend")
+		self._internal.sort()
+
+	# -- VA blocks ------------------------------------------------------------------------------
+	def _addVABlocks(self):
+		heap = self.heap
+		for va in heap.getVABlocks():
+			vab = MnVirtualAllocdBlock(va, heapbase=heap.heapbase)
+
+			def va_fields(addr, vab=vab):
+				return [
+					("VA Block", _ptrUpper(vab.address)),
+					("Commit Size", _sizeText(vab.CommitSize)),
+					("Reserve Size", _sizeText(vab.ReserveSize)),
+					("BusyBlock", _ptrUpper(vab.BusyBlockAddr)),
+					("UserPtr", _ptrUpper(vab.address + vab.getUserOverhead())),
+				]
+			self._add(va, vab.BusyBlockAddr, "_HEAP_VIRTUAL_ALLOC_ENTRY",
+			          "VA block header", fields=va_fields,
+			          view="-vablocks")
+
+	# -- BlocksIndex / ListHints ----------------------------------------------------------------
+	def _addBlocksIndex(self):
+		bi = self.heap.getBlockIndex()
+		if bi is None:
+			return
+		bi_size = _structSizeFromOffsets(MnNTBlockIndex._offsets, archValue(4, 8))
+		for tier, node in enumerate(bi.walk()):
+			name = "BlocksIndex" if tier == 0 else "BlocksIndex ExtendedLookup tier %d" % tier
+
+			def bi_fields(addr, node=node, tier=tier):
+				return [
+					("Tier", "%d%s" % (tier, "" if tier == 0 else " (ExtendedLookup)")),
+					("Size Classes", "0x%x - 0x%x (in 0x%x-byte units)" % (
+						node.BaseIndex, node.BaseIndex + max(node.ArraySize, 1) - 1, HEAPGRANULARITY)),
+					("Item Count", "%d" % node.ItemCount),
+					("Out of Range Items", "%d" % node.OutOfRangeItems),
+					("ListHints", _ptrUpper(node.ListHints)),
+					("ListsInUseUlong", _ptrUpper(node.ListsInUseUlong)),
+					("ExtendedLookup", _ptrUpper(node.ExtendedLookup) if node.ExtendedLookup else "(none)"),
+				]
+			self._add(node.address, node.address + bi_size, "_HEAP_LIST_LOOKUP",
+			          name, fields=bi_fields, view="-listhints")
+			count = node.ArraySize if 0 < node.ArraySize <= self._MAX_ARRAY else 0
+			elt = node.list_hints.elt
+			if node.ListHints and count:
+				def lh_fields(addr, node=node, elt=elt):
+					i = (addr - node.ListHints) // elt
+					n = node.BaseIndex + i
+					hint = readPtr(node.ListHints + i * elt) or 0
+					return [
+						("Size Class", "0x%x (chunk size 0x%x)" % (n, n * HEAPGRANULARITY)),
+						("Flink", _ptrUpper(hint)),
+					]
+				self._add(node.ListHints, node.ListHints + count * elt, "_LIST_ENTRY",
+				          "%s ListHints" % name, fields=lh_fields, elem_size=elt,
+				          elem_name="ListHints", view="-listhints")
+			if node.ListsInUseUlong and count:
+				self._add(node.ListsInUseUlong, node.ListsInUseUlong + ((count + 31) // 32) * 4,
+				          "ULONG[]", "%s ListsInUseUlong" % name, fields=bi_fields,
+				          view="-listhints")
+
+	# -- the LFH --------------------------------------------------------------------------------
+	def _addLFH(self):
+		heap = self.heap
+		if not getattr(heap, "usesLFH", lambda: False)():
+			return
+		fe = heap.getFrontEndAllocator()
+		if fe is None or not fe.address:
+			return
+		lfh = fe.address
+		ptr = archValue(4, 8)
+		buckets = fe.getBuckets()
+		by_index = dict((b.bucket_index, b) for b in buckets)
+		si_cls = fe._segmentinfo_class
+
+		def bucket_text(i):
+			b = by_index.get(i)
+			if b is None:
+				return "%s" % i
+			return "%d (UserSize %s)" % (i, _lfhBucketServed(b, by_index)[0])
+
+		region_start, region_end = fe.getRegion()
+		struct_end = fe.structEnd()
+
+		def lfh_fields(addr):
+			return [
+				("LFH", _ptrUpper(lfh)),
+				("Heap", _ptrUpper(fe.Heap)),
+				("Buckets", "%d (%d active)" % (len(buckets), len(fe.getActiveBuckets()))),
+				("SubSegment Zones", "%d" % len(fe.getBlockZones())),
+				("LocalData", _ptrUpper(fe.LocalData)),
+			]
+		if region_end > struct_end:
+			def res_fields(addr):
+				return [
+					("LFH", _ptrUpper(lfh)),
+					("Reservation", "%s - %s" % (_ptrUpper(region_start), _ptrUpper(region_end))),
+					("Committed Up To", _ptrUpper(getattr(fe, "FirstUncommittedAddress", 0) or 0)),
+					("Next LSI Array", _ptrUpper(getattr(fe, "NextSegmentInfoArrayAddress", 0) or 0)),
+				]
+			self._add(region_start, region_end, "LFH reservation",
+			          "LFH reservation", fields=res_fields, precise=False, view="-lfh")
+		self._add(lfh, struct_end, "_LFH_HEAP", "LFH front end",
+		          fields=lfh_fields, view="-lfh")
+
+		n = len(buckets)
+		bsize = MnNTLFHBucket._BUCKET_SIZE
+		if fe.Buckets and n:
+			def bucket_fields(addr):
+				i = (addr - fe.Buckets) // bsize
+				out = [("Bucket", bucket_text(i))]
+				b = by_index.get(i)
+				if b is not None:
+					subsegs = len(b.getSubSegments()) if b.isActive() else 0
+					lsi = getattr(getattr(b, "segment_info", None), "address", 0)
+					out += [
+						("BlockUnits", "0x%x (block size 0x%x)" % (b.BlockUnits, b.block_size_bytes)),
+						("Active", "%s (%d subsegment%s)" % (b.isActive(), subsegs, "" if subsegs == 1 else "s")),
+						("LSI", _ptrUpper(lsi) if lsi else "(none)"),
+					]
+				return out
+			self._add(fe.Buckets, fe.Buckets + n * bsize, "_HEAP_BUCKET",
+			          "LFH bucket", fields=bucket_fields,
+			          elem_size=bsize, elem_name="Buckets", view="-lfh")
+		for attr in ("SegmentInfoArrays", "AffinitizedInfoArrays"):
+			base = getattr(fe, attr, 0) or 0
+			if not base or not n:
+				continue
+
+			def arr_fields(addr, base=base):
+				i = (addr - base) // ptr
+				val = readPtr(base + i * ptr) or 0
+				return [("Bucket", bucket_text(i)),
+				        ("Points To", _ptrUpper(val))]
+			self._add(base, base + n * ptr, "_HEAP_LOCAL_SEGMENT_INFO *",
+			          "_LFH_HEAP.%s" % attr, fields=arr_fields,
+			          elem_size=ptr, elem_name=attr, view="-lfh")
+		if fe.LocalData:
+			ld_cls = fe._localdata_class
+
+			def ld_fields(addr):
+				return [
+					("CrtZone", _ptrUpper(readPtr(ld_cls.crtZoneAt(fe.LocalData)) or 0)),
+					("LowFragHeap", _ptrUpper(readPtr(ld_cls.lowFragHeapAt(fe.LocalData)) or 0)),
+				]
+			self._add(fe.LocalData, fe.LocalData + fe.localDataSize(), "_HEAP_LOCAL_DATA",
+			          "LFH local data", fields=ld_fields,
+			          view="-lfh")
+
+		stride = si_cls.lsiStride()
+		for si in fe.getSegmentInfos():
+			if not si.address:
+				continue
+			b = getattr(si, "bucket", None)
+			bidx = b.bucket_index if b is not None else None
+
+			def lsi_fields(addr, si=si, bidx=bidx):
+				active = readPtr(si_cls.activeSubsegmentAt(si.address)) or 0
+				return [("Bucket", bucket_text(bidx)),
+				        ("ActiveSubsegment", _ptrUpper(active) if active else "(none)"),
+				        ("SubSegments", "%d" % len(si.getSubSegments()))]
+			self._add(si.address, si.address + stride, "_HEAP_LOCAL_SEGMENT_INFO",
+			          "LSI of bucket %s" % bidx, fields=lsi_fields, view="-lfh")
+
+		ss_size = fe._subsegment_class.structSize()
+		zone_cls = fe._crtzone_class
+		zone_hdr = _structSizeFromOffsets(zone_cls._offsets, ptr)
+		for z in fe.getBlockZones():
+			za = z.get("address", 0)
+			if not za:
+				continue
+
+			def zone_fields(addr, za=za):
+				first = zone_cls(za).firstSlot()
+				out = [("Zone", _ptrUpper(za)), ("First Slot", _ptrUpper(first)),
+				       ("Slot Size", _sizeText(ss_size))]
+				if addr < first:
+					out.append(("Part", "zone header"))
+				else:
+					out.append(("Slot", "%d (empty)" % ((addr - first) // ss_size)))
+				return out
+			# A zone is a heap-internal chunk: it spans that chunk, or at least its own header.
+			self._add(za, self._internalEnd(za) or (za + zone_hdr), "_LFH_BLOCK_ZONE",
+			          "LFH subsegment zone",
+			          fields=zone_fields, view="-lfh")
+
+		sources = {"working": "working set (Active / CachedItems)",
+		           "retired": "zone slot / reclaim list",
+		           "deleted": "_HEAP_LOCAL_DATA.DeletedSubSegments"}
+		for ss in fe.getAllSubSegmentsComplete():
+			if not ss.address or getattr(ss, "corrupted", False):
+				continue
+			bidx = None
+			pb = getattr(ss, "parent_bucket", None)
+			if pb is not None:
+				bidx = pb.bucket_index
+			elif ss.LocalInfo:
+				bidx = u16(si_cls.bucketIndexAt(ss.LocalInfo))
+			stride_b = ss.BlockSize * HEAPGRANULARITY
+
+			def ss_fields(addr, ss=ss, bidx=bidx, stride_b=stride_b):
+				busy, free = ss.getBusyCount(), ss.getFreeCount()
+				return [
+					("Bucket", bucket_text(bidx)),
+					("Role", ss.role or "-"),
+					("Found In", sources.get(getattr(ss, "complete_source", "working"), "?")),
+					("UserBlocks", _ptrUpper(ss.UserBlocks)),
+					("Blocks", "%d x 0x%x (%d) bytes" % (ss.BlockCount, stride_b, stride_b)),
+					("Busy/Free (Total)", "%d/%d (%d)" % (busy, free, ss.BlockCount)),
+					("LocalInfo", _ptrUpper(ss.LocalInfo)),
+				]
+			self._add(ss.address, ss.address + ss_size, "_HEAP_SUBSEGMENT",
+			          "LFH subsegment (bucket %s)" % bidx, fields=ss_fields, view="-lfh")
+
+			ud = ss.getUserBlock()
+			first = ud.first_block_addr if ud is not None and not ud.corrupted else 0
+			if not (ss.UserBlocks < first <= ss.UserBlocks + ss._MAX_USERDATA_HEADER):
+				continue
+
+			def ud_fields(addr, ss=ss, bidx=bidx, first=first, stride_b=stride_b):
+				return [
+					("SubSegment", _ptrUpper(ss.address)),
+					("Bucket", bucket_text(bidx)),
+					("First Block", _ptrUpper(first)),
+					("Blocks", "%d x 0x%x (%d) bytes" % (ss.BlockCount, stride_b, stride_b)),
+				]
+			self._add(ss.UserBlocks, first, "_HEAP_USERDATA_HEADER",
+			          "UserBlocks header (bucket %s)" % bidx,
+			          fields=ud_fields, view="-lfh")
+			self._add(ss.UserBlocks, ss.getRange()[1], "UserBlocks",
+			          "UserBlocks (bucket %s)" % bidx, fields=ud_fields,
+			          precise=False, view="-lfh")
+
+
 class MnNTHeap(MnHeap):
 	"""
 	NT Heap implementation (_HEAP)
@@ -21127,6 +21678,15 @@ class MnNTHeap(MnHeap):
 					return True
 		except Exception:
 			pass
+		# The LFH's own memory: from Win8 the _LFH_HEAP and its LSI arrays live in a reservation
+		# of their own, outside every segment.
+		try:
+			if getattr(self, "usesLFH", lambda: False)():
+				start, end = self.getFrontEndAllocator().getRegion()
+				if start <= addr < end:
+					return True
+		except Exception:
+			pass
 		# VirtualAllocdBlocks (large allocations) -- [entry, entry + commit_size).
 		try:
 			for va_addr, info in self.getVABlocks().items():
@@ -21356,6 +21916,19 @@ class MnNTHeap(MnHeap):
 			if start <= addr < end:
 				return chunk
 		return None
+
+	def getStructureIndex(self):
+		"""This heap's structure index (MnNTStructureIndex), built once and cached."""
+		if getattr(self, "_struct_index", None) is None:
+			self._struct_index = MnNTStructureIndex(self)
+		return self._struct_index
+
+	def findStructure(self, addr):
+		"""The innermost management structure covering *addr*, or None. Only a heap that owns
+		*addr* builds its index."""
+		if not self.ownsAddress(addr):
+			return None
+		return self.getStructureIndex().find(addr)
 
 	def classifyAddress(self, addr):
 		"""Identify which allocator component owns an address.
@@ -22339,7 +22912,61 @@ class MnDphHeapRoot(object):
 		"CreateStackTrace": (0x0b8, 0x158),
 		"NormalBusyList":   (0x0c0, 0x168),   # light busy blocks, linked through H.Internal
 		"DelayFreeBytes":   (0x6e4, 0xda8),   # bytes held in quarantine
+		# Node bookkeeping: every record describes a block or sits on one of these lists;
+		# NodesCount counts them all.
+		"NodesCount":          (0x00c, 0x010),
+		"PoolReservedLimit":   (0x01c, 0x030),   # end of the node pool being carved
+		"NodeToAllocate":      (0x058, 0x0a0),
+		"UnusedNodeList":      (0x084, 0x0f8),   # LIST_ENTRY of spare records, linked at node+0
+		"UnusedNodeCount":     (0x08c, 0x108),
+		"GeneralizedFreeList": (0x094, 0x118),   # LIST_ENTRY of free-range records, linked at node+0
+		"FreeCount":           (0x09c, 0x128),   # free-range records on all free lists
+		"PoolCommitLimit":     (0x0a0, 0x130),   # where the next node page is carved
+		"SpecializedFreeList": (0x0c8, 0x178),   # _LIST_ENTRY[64] of free-range records
+		"DelayFreeListLookup": (0x2c8, 0x578),   # PVOID[257]
+		"HeapCritSectionStorage": (0x6cc, 0xd80),  # the heap lock (HeapCritSect points here)
 	}
+	# sizeof(_DPH_HEAP_ROOT), the same on every Win10/11 verifier.dll.
+	_SIZE = (0x6e8, 0xdb0)
+	SPECIALIZED_FREE_LISTS = 64
+	DELAY_FREE_LOOKUP = 257
+	# Node pool size. Records are carved from a pool one page at a time (78 / 39 per page); the
+	# first pool starts at the root and shares its page (44 / 5 records after the root).
+	_NODE_POOL_SIZE = (0x4000, 0x68000)
+
+	# Field names in offset order, (name, x86, x64, "L" for a _LIST_ENTRY): names the field an -a
+	# address falls in.
+	_LAYOUT = (
+		("Signature", 0x000, 0x000, ""), ("HeapFlags", 0x004, 0x004, ""),
+		("HeapCritSect", 0x008, 0x008, ""), ("NodesCount", 0x00c, 0x010, ""),
+		("VirtualStorageList", 0x010, 0x018, "L"), ("VirtualStorageCount", 0x018, 0x028, ""),
+		("PoolReservedLimit", 0x01c, 0x030, ""), ("BusyNodesTable", 0x020, 0x038, ""),
+		("NodeToAllocate", 0x058, 0x0a0, ""), ("nBusyAllocations", 0x05c, 0x0a8, ""),
+		("nBusyAllocationBytesCommitted", 0x060, 0x0b0, ""),
+		("pFreeAllocationListHead", 0x064, 0x0b8, ""),
+		("FullPageHeapDelayedListTail", 0x068, 0x0c0, ""),
+		("DelayFreeQueueHead", 0x06c, 0x0c8, ""), ("DelayFreeQueueTail", 0x070, 0x0d0, ""),
+		("DelayFreeCount", 0x074, 0x0d8, ""), ("LookasideList", 0x078, 0x0e0, "L"),
+		("LookasideCount", 0x080, 0x0f0, ""), ("UnusedNodeList", 0x084, 0x0f8, "L"),
+		("UnusedNodeCount", 0x08c, 0x108, ""),
+		("nBusyAllocationBytesAccessible", 0x090, 0x110, ""),
+		("GeneralizedFreeList", 0x094, 0x118, "L"), ("FreeCount", 0x09c, 0x128, ""),
+		("PoolCommitLimit", 0x0a0, 0x130, ""), ("NextHeap", 0x0a4, 0x138, "L"),
+		("ExtraFlags", 0x0ac, 0x148, ""), ("Seed", 0x0b0, 0x14c, ""),
+		("NormalHeap", 0x0b4, 0x150, ""), ("CreateStackTrace", 0x0b8, 0x158, ""),
+		("ThreadInHeap", 0x0bc, 0x160, ""), ("BusyListHead", 0x0c0, 0x168, "L"),
+		("SpecializedFreeList", 0x0c8, 0x178, ""), ("DelayFreeListLookup", 0x2c8, 0x578, ""),
+		("HeapCritSectionStorage", 0x6cc, 0xd80, ""), ("nDelayFreeSize", 0x6e4, 0xda8, ""),
+	)
+
+	@classmethod
+	def structSize(cls):
+		"""sizeof(_DPH_HEAP_ROOT), or None when this layout does not define it."""
+		return cls._SIZE[MnPEB.getArch()]
+
+	@classmethod
+	def nodePoolSize(cls):
+		return cls._NODE_POOL_SIZE[MnPEB.getArch()]
 
 	def _offset(self, name):
 		"""Arch-appropriate _DPH_HEAP_ROOT field offset for *name*. None when not known here."""
@@ -22796,16 +23423,24 @@ class MnDphHeapRoot(object):
 		self._normal_blocks = blocks
 		return blocks
 
+	def getEvictedBlocks(self):
+		"""Blocks on LookasideList: freed, evicted from the quarantine, not yet handed out."""
+		try:
+			return [n for n in self.getLookasideBlocks() if n.isEvicted]
+		except Exception as e:
+			mndbg.dbgp("MnDphHeapRoot.getEvictedBlocks: %s" % str(e), errormode=False)
+			return []
+
+	def getTrackedBlocks(self):
+		"""Every full block the root tracks: busy, quarantined and evicted."""
+		return self.getBusyNodes() + self.getDelayFreeNodes() + self.getEvictedBlocks()
+
 	def findNodeForAddress(self, addr):
-		"""Block (busy or quarantined) whose reservation contains *addr*, or None. bisect over
-		spans built once per root, so a lookup does not re-walk the tree."""
+		"""Block (busy, quarantined or evicted) whose reservation contains *addr*, or None. bisect
+		over spans built once per root, so a lookup does not re-walk the lists."""
 		if getattr(self, "_span_index", None) is None:
 			spans = []
-			for node in self.getBusyNodes():
-				start, end = node.getSpan()
-				if start and end > start:
-					spans.append((start, end, node))
-			for node in self.getDelayFreeNodes():
+			for node in self.getTrackedBlocks():
 				start, end = node.getSpan()
 				if start and end > start:
 					spans.append((start, end, node))
@@ -22822,12 +23457,11 @@ class MnDphHeapRoot(object):
 		return None
 
 	def findNodeByRecord(self, addr):
-		"""Block whose _DPH_HEAP_BLOCK record contains *addr*, busy or quarantined, or None. The
-		records live in node pools inside the page heap's own reservation, apart from the user
-		allocations findNodeForAddress() covers."""
+		"""Block whose _DPH_HEAP_BLOCK record contains *addr*, busy, quarantined or evicted, or
+		None. The records live in node pools inside the page heap's own reservation, apart from the
+		user allocations findNodeForAddress() covers."""
 		if getattr(self, "_record_index", None) is None:
-			recs = sorted(((n.address, n) for n in self.getBusyNodes() + self.getDelayFreeNodes()),
-			              key=lambda t: t[0])
+			recs = sorted(((n.address, n) for n in self.getTrackedBlocks()), key=lambda t: t[0])
 			self._record_index = recs
 			self._record_starts = [t[0] for t in recs]
 		if not self._record_starts:
@@ -22871,6 +23505,16 @@ class MnDphHeapBlock(object):
 	# here. _SIZE is the size the engine carves a record at.
 	_SIZE = (0x034, 0x068)
 
+	# Field names, as in MnDphHeapRoot._LAYOUT. +0 is a union, named after the record's role.
+	_LAYOUT = (
+		("TableLinks", 0x000, 0x000, "L"), ("pUserAllocation", 0x010, 0x020, ""),
+		("pVirtualBlock", 0x014, 0x028, ""), ("nVirtualBlockSize", 0x018, 0x030, ""),
+		("Flags", 0x01c, 0x038, ""), ("Unused1", None, 0x03c, ""),
+		("nUserRequestedSize", 0x020, 0x040, ""), ("AdjacencyEntry", 0x024, 0x048, "L"),
+		("Unused2", None, 0x058, ""), ("ThreadId", 0x02c, 0x05c, ""),
+		("StackTrace", 0x030, 0x060, ""),
+	)
+
 	# _DPH_HEAP_BLOCK_FLAGS -- the record's own state, so it reports the same state whichever
 	# list it was reached from.
 	_FLAG_VIRTUAL    = 0x01
@@ -22912,6 +23556,8 @@ class MnDphHeapBlock(object):
 		# Starting guess from whichever walk produced this record (AVL vs delay-free queue);
 		# replaced below by the record's own Flags when they are readable.
 		self.isQuarantined = quarantined
+		# Freed, evicted from the quarantine onto LookasideList, and waiting to be handed out.
+		self.isEvicted = False
 		self.corrupted = False
 		self.corruption_reason = ""
 		self._chunk = None
@@ -22939,6 +23585,9 @@ class MnDphHeapBlock(object):
 				self.isQuarantined = True
 			elif self.Flags & self._FLAG_BUSY:
 				self.isQuarantined = False
+			elif self.Flags & self._FLAG_LOOKASIDE:
+				self.isQuarantined = False
+				self.isEvicted = True
 		except Exception as e:
 			self.corrupted = True
 			self.corruption_reason = "Failed to read _DPH_HEAP_BLOCK at %s: %s" % (
@@ -22947,6 +23596,12 @@ class MnDphHeapBlock(object):
 			self.pUserAllocation = self.pVirtualBlock = 0
 			self.nVirtualBlockSize = self.nUserRequestedSize = 0
 			self.StackTrace = self.Flags = 0
+
+	@property
+	def isFreed(self):
+		"""Freed by the application and still held by the engine, in the quarantine or on the reuse
+		list. Its pages are no-access either way."""
+		return self.isQuarantined or self.isEvicted
 
 	def _field(self, name):
 		"""Pointer-sized field from the cached buffer, or None when the offset is unknown here."""
@@ -22983,11 +23638,12 @@ class MnDphHeapBlock(object):
 		return tid or None
 
 	def getFreeStackTrace(self):
-		"""Free-time trace handle for a quarantined block, or None.
+		"""Free-time trace handle for a freed block, or None.
 
 		The free path records it into the SAME slot as the allocation trace, gated on ExtraFlags
-		bit 0x02, so a freed block has a free trace and no allocation trace."""
-		if not self.isQuarantined:
+		bit 0x02, so a freed block has a free trace and no allocation trace. Eviction onto the
+		reuse list releases it."""
+		if not self.isFreed:
 			return None
 		return self.StackTrace or None
 
@@ -22996,7 +23652,7 @@ class MnDphHeapBlock(object):
 
 		None once the block is freed: the free path overwrites this slot with the free trace
 		(see getFreeStackTrace), so the allocation trace is simply gone after a free."""
-		if self.isQuarantined:
+		if self.isFreed:
 			return None
 		return self.StackTrace or None
 
@@ -23112,6 +23768,7 @@ class MnDphHeapBlockXP(MnDphHeapBlock):
 		"DelayEntryNext":     (None,  None),
 	}
 	_SIZE = (0x028, None)
+	_LAYOUT = ()
 
 
 class MnDphHeapRootXP(MnDphHeapRoot):
@@ -23150,7 +23807,22 @@ class MnDphHeapRootXP(MnDphHeapRoot):
 		"NextHeap":            (None,  None),   # pNextHeapRoot/pPrevHeapRoot, not a LIST_ENTRY
 		"NormalBusyList":      (None,  None),
 		"DelayFreeBytes":      (None,  None),
+		# Node bookkeeping: not mapped for this layout.
+		"NodesCount":          (None,  None),
+		"PoolReservedLimit":   (None,  None),
+		"NodeToAllocate":      (None,  None),
+		"UnusedNodeList":      (None,  None),
+		"UnusedNodeCount":     (None,  None),
+		"GeneralizedFreeList": (None,  None),
+		"FreeCount":           (None,  None),
+		"PoolCommitLimit":     (None,  None),
+		"SpecializedFreeList": (None,  None),
+		"DelayFreeListLookup": (None,  None),
+		"HeapCritSectionStorage": (None, None),
 	}
+	_SIZE = (None, None)
+	_NODE_POOL_SIZE = (None, None)
+	_LAYOUT = ()
 
 	def getBusyNodes(self):
 		"""Busy blocks from the root's busy LIST -- this layout has no AVL table. Cached."""
@@ -23175,6 +23847,417 @@ class MnDphHeapRootXP(MnDphHeapRoot):
 			self.busy_walk_truncated = True
 		self._busy_nodes = nodes
 		return nodes
+
+
+class MnDphPageHeapList(object):
+	"""verifier.dll's ring of every page heap in the process: the _DPH_HEAP_ROOTs linked through
+	NextHeap, headed by verifier!AVrfpDphPageHeapList. Heap discovery uses it to confirm and
+	complete the PEB / ntdll heap lists and the region scan.
+
+	The ring is entered through the root of a page heap those walks found (`seeds`, page-heap
+	handles); a seed whose links do not close (a destroyed heap's stale entry) is skipped. Each
+	step checks Flink->Blink, each member must carry the root signature and a page-heap handle
+	page, and the one other node is the head, which lies in verifier.dll. A damaged ring stops the
+	walk.
+
+	  handles   page-heap handles in ring order, from the head
+	  walked    True when a closed ring was walked (membership is meaningful)
+	  head      address of the list head (0 if not seen)
+	  problems  inconsistencies (broken link, foreign node, head outside verifier, ...)"""
+
+	_MAX_NODES = 4096
+
+	def __init__(self, seeds=()):
+		self.handles = []
+		self.walked = False
+		self.head = 0
+		self.problems = []
+		self._members = set()
+		try:
+			self._walk(list(seeds))
+		except Exception as e:
+			mndbg.dbgp("MnDphPageHeapList: %s" % str(e), errormode=False)
+			self.problems.append("walk failed: %s" % str(e))
+
+	def contains(self, handle):
+		return handle in self._members
+
+	def _ring(self, start):
+		"""Walk the ring from list node *start*: (handles, head, problem). problem is None when the
+		walk came back to *start* over consistent links."""
+		ptr = archValue(4, 8)
+		link_off = MnDphHeapRoot.offsetOf("NextHeap")
+		handles, head = [], 0
+		node, seen = start, set()
+		while True:
+			if node in seen:
+				return handles, head, "the ring loops back to %s without closing at %s" % (
+					_ptrUpper(node), _ptrUpper(start))
+			if len(seen) >= self._MAX_NODES:
+				return handles, head, "no end after %d nodes" % self._MAX_NODES
+			seen.add(node)
+			root = node - link_off
+			if u32(root + MnDphHeapRoot.offsetOf("Signature")) == MnDphHeapRoot.SIGNATURE:
+				handle = root - MnPageHeap.ROOT_DELTA
+				if MnPageHeap.isPageHeapHandle(handle):
+					handles.append(handle)
+				else:
+					self.problems.append("root %s is on the list, but its handle page %s does not "
+					                     "read as a page heap" % (_ptrUpper(root), _ptrUpper(handle)))
+			elif not head:
+				head = node      # the one node that is not a root: verifier's list head
+			else:
+				return handles, head, "%s is on the list but is neither a _DPH_HEAP_ROOT nor the head" % (
+					_ptrUpper(node))
+			flink = readPtr(node)
+			if not flink:
+				return handles, head, "unreadable Flink at %s" % _ptrUpper(node)
+			if readPtr(flink + ptr) != node:
+				return handles, head, "broken link: %s -> %s, whose Blink does not point back" % (
+					_ptrUpper(node), _ptrUpper(flink))
+			node = flink
+			if node == start:
+				return handles, head, None
+
+	def _walk(self, seeds):
+		if not MnDphHeapRoot.hasField("NextHeap"):
+			return       # a layout without the LIST_ENTRY (XP links roots another way)
+		link_off = MnDphHeapRoot.offsetOf("NextHeap")
+		first_problem = None
+		for seed in seeds:
+			start = MnPageHeap.rootAddress(seed) + link_off
+			handles, head, problem = self._ring(start)
+			if problem is not None:
+				first_problem = first_problem or problem
+				mndbg.dbgp("MnDphPageHeapList: walk from %s: %s" % (_ptrUpper(seed), problem),
+				           errormode=False)
+				continue
+			self.walked = True
+			self.head = head
+			# Ring order from the head, as verifier keeps it.
+			if head:
+				order = []
+				node = readPtr(head) or 0
+				while node and node != head and len(order) < len(handles):
+					h = node - link_off - MnPageHeap.ROOT_DELTA
+					if h in handles:
+						order.append(h)
+					node = readPtr(node) or 0
+				if len(order) == len(handles):
+					handles = order
+			self.handles = handles
+			break
+		if not self.walked:
+			if first_problem:
+				self.problems.append(first_problem)
+			return
+		self._members = set(self.handles)
+		if not self.head:
+			self.problems.append("no list head on the ring (every node is a _DPH_HEAP_ROOT)")
+		else:
+			try:
+				owner = MnPointer(self.head).belongsTo() or ""
+			except Exception:
+				owner = ""
+			if not owner.lower().startswith("verifier"):
+				self.problems.append("the list head %s is not in verifier.dll%s" % (
+					_ptrUpper(self.head), " (it is in %s)" % owner if owner else ""))
+
+
+class MnDphStructureIndex(MnStructureIndex):
+	"""Address index of one page heap's own structures (cached by MnPageHeap.getStructureIndex):
+
+	  handle page ........... the fake _HEAP the application holds
+	  _DPH_HEAP_ROOT ........ with BusyNodesTable (_RTL_AVL_TABLE), SpecializedFreeList[],
+	                          DelayFreeListLookup[] and the heap lock (_RTL_CRITICAL_SECTION)
+	  reservations .......... every range on VirtualStorageList
+	  node pools ............ the regions the _DPH_HEAP_BLOCK records are carved from
+	  nodes ................. every record that describes no block (unused, reservation, free
+	                          range, spare), and each free range
+	A busy, quarantined or evicted block's record belongs to that block's chunk view and is not
+	an entry.
+
+	The records come from the root's lists (busy table, delay queue, VirtualStorageList,
+	UnusedNodeList, GeneralizedFreeList, SpecializedFreeList[], LookasideList, NodeToAllocate);
+	their total equals NodesCount. A pool is nodePoolSize() long and carved from its start, one
+	page at a time: the first starts at the root, the current one ends at PoolReservedLimit, a new
+	reservation starts with one holding its own record, and any other record page lies in a pool
+	carved from free space, starting at the first page of its run."""
+
+	# Role of a record -> the name of the +0 union member it is linked through.
+	_LINK_NAMES = {"unused": "UnusedListEntry", "reservation": "VirtualListEntry",
+	               "free range": "FreeListEntry", "spare": "TableLinks"}
+	_ROLE_ORDER = ("busy", "free", "reuse pool", "reservation", "unused", "free range", "spare")
+	# _RTL_CRITICAL_SECTION fields worth reporting, and its size.
+	_CS_FIELDS = (("LockCount", 0x04, 0x08), ("RecursionCount", 0x08, 0x0c), ("OwningThread", 0x0c, 0x10))
+	_CS_SIZE = (0x18, 0x28)
+
+	def __init__(self, heap):
+		self.heap = heap
+		self.root = heap.getRoot()
+		self.entries = []
+		self.roles = {}            # record address -> role
+		self.records = {}          # record address -> MnDphHeapBlock
+		self.free_lists = {}       # free-range record -> the list it is on
+		self.vs_nodes = []
+		self.pools = []            # sorted (start, end)
+		self._build((self._addHandle, self._addRoot, self._collectNodes, self._addReservations,
+		             self._addPools, self._addNodes))
+
+	# -- helpers ----------------------------------------------------------------------------------
+	def _rootPtr(self, name):
+		if not self.root.hasField(name):
+			return 0
+		return readPtr(self.root.address + self.root._offset(name)) or 0
+
+	def _rootU32(self, name):
+		if not self.root.hasField(name):
+			return None
+		return u32(self.root.address + self.root._offset(name))
+
+	def _nodesText(self):
+		claimed = self._rootU32("NodesCount")
+		counts = {}
+		for role in self.roles.values():
+			counts[role] = counts.get(role, 0) + 1
+		parts = ["%s %d" % (r, counts[r]) for r in self._ROLE_ORDER if counts.get(r)]
+		walked = len(self.roles)
+		text = "%d (%s)" % (claimed if claimed is not None else walked, ", ".join(parts) or "none walked")
+		if claimed is not None and claimed != walked:
+			text += "  ** %d walked **" % walked
+		return text
+
+	def _poolOf(self, addr):
+		pos = bisect.bisect_right(self.pools, (addr, float("inf"))) - 1
+		if pos >= 0 and self.pools[pos][0] <= addr < self.pools[pos][1]:
+			return self.pools[pos]
+		return None
+
+	# -- the handle page and the root -------------------------------------------------------------
+	def _addHandle(self):
+		heap = self.heap
+		hb = heap.heapbase
+
+		def fields(addr):
+			out = []
+			for name in ("Flags", "ForceFlags"):
+				v = u32(hb + MnPageHeap.offsetOf(name))
+				out.append((name, "0x%08x [%s]" % (v, heap.getFlagsText(v)) if v is not None else "?"))
+			out.append(("_DPH_HEAP_ROOT", _ptrUpper(self.root.address)))
+			return out
+		self._add(hb, MnPageHeap.rootAddress(hb), "_HEAP", "page heap handle", fields=fields,
+		          view="-pageheap")
+
+	def _addRoot(self):
+		root = self.root
+		ra = root.address
+		# A layout without a known size (pre-Vista) still owns the root page.
+		size = root.structSize() or 0x1000
+
+		def root_fields(addr):
+			return [
+				("Field", _layoutFieldAt(root._LAYOUT, addr - ra)),
+				("Signature", "0x%08x%s" % (root.Signature, "" if root.isValid() else "  ** unexpected **")),
+				("ExtraFlags", "0x%08x [%s]" % (root.ExtraFlags, root.getExtraFlagsText())),
+				("Standard Heap", _ptrUpper(root.NormalHeap) if root.NormalHeap else "(none)"),
+				("Nodes", self._nodesText()),
+				("Node Pools", "%d" % len(self.pools)),
+				("Reservations", "%d" % len(self.vs_nodes)),
+			]
+		self._add(ra, ra + size, "_DPH_HEAP_ROOT", "page heap root", fields=root_fields,
+		          view="-pageheap")
+		ptr = archValue(4, 8)
+		ai = MnPEB.getArch()
+
+		if root.hasField("BusyNodesTable"):
+			table = root.getBusyNodesTable()
+
+			def avl_fields(addr):
+				n = table.getCount()
+				walked = len(root.getBusyNodes())
+				return [
+					("Elements", "%d%s" % (n, "  ** %d walked **" % walked if walked != n else "")),
+					("Depth", "%d" % table.getDepth()),
+					("Root Node", _ptrUpper(table.getRootLinks())),
+				]
+			self._add(table.address, table.address + MnAvlTable.size(), "_RTL_AVL_TABLE",
+			          "_DPH_HEAP_ROOT.BusyNodesTable", fields=avl_fields, view="-pageheap -extend")
+
+		if root.hasField("SpecializedFreeList"):
+			sfl = ra + root._offset("SpecializedFreeList")
+
+			def sfl_fields(addr):
+				head = sfl + (addr - sfl) // (2 * ptr) * 2 * ptr
+				n = len(list(MnListEntry(head).walk()))
+				return [("Flink", _ptrUpper(readPtr(head) or 0)), ("Entries", "%d" % n)]
+			self._add(sfl, sfl + root.SPECIALIZED_FREE_LISTS * 2 * ptr, "_LIST_ENTRY",
+			          "_DPH_HEAP_ROOT.SpecializedFreeList", fields=sfl_fields, elem_size=2 * ptr,
+			          elem_name="SpecializedFreeList", view="-pageheap")
+
+		if root.hasField("DelayFreeListLookup"):
+			dfl = ra + root._offset("DelayFreeListLookup")
+
+			def dfl_fields(addr):
+				return [("Points To", _ptrUpper(readPtr(dfl + (addr - dfl) // ptr * ptr) or 0))]
+			self._add(dfl, dfl + root.DELAY_FREE_LOOKUP * ptr, "PVOID",
+			          "_DPH_HEAP_ROOT.DelayFreeListLookup", fields=dfl_fields, elem_size=ptr,
+			          elem_name="DelayFreeListLookup", view="-pageheap")
+
+		if root.hasField("HeapCritSectionStorage"):
+			cs = ra + root._offset("HeapCritSectionStorage")
+
+			def cs_fields(addr):
+				out = []
+				for name, o86, o64 in self._CS_FIELDS:
+					o = (o86, o64)[ai]
+					if name == "OwningThread":
+						v = readPtr(cs + o) or 0
+						out.append((name, "0x%x" % v if v else "(none)"))
+					else:
+						v = u32(cs + o)
+						if v is not None and v & 0x80000000:
+							v -= 1 << 32
+						out.append((name, "%d" % v if v is not None else "?"))
+				return out
+			self._add(cs, cs + self._CS_SIZE[ai], "_RTL_CRITICAL_SECTION",
+			          "_DPH_HEAP_ROOT.HeapCritSectionStorage", fields=cs_fields, view="-pageheap")
+
+	# -- the records ------------------------------------------------------------------------------
+	def _collectNodes(self):
+		root = self.root
+		block_cls = root.BLOCK_CLASS
+
+		def put(addr, role, node=None):
+			if not addr or addr in self.roles:
+				return
+			if node is None:
+				node = block_cls(addr, root)
+				if node.corrupted:
+					return
+			self.roles[addr] = role
+			self.records[addr] = node
+
+		def guarded(what, fn):
+			try:
+				fn()
+			except Exception as e:
+				mndbg.dbgp("MnDphStructureIndex(0x%x): %s: %s" % (self.heap.heapbase, what, str(e)),
+				           errormode=False)
+
+		def walk_list(name, role, label=None):
+			if not root.hasField(name):
+				return
+			for entry in MnListEntry(root.address + root._offset(name)).walk():
+				put(entry, role)
+				if label and entry in self.roles:
+					self.free_lists.setdefault(entry, label)
+
+		guarded("busy", lambda: [put(n.address, "busy", n) for n in root.getBusyNodes()])
+		guarded("free", lambda: [put(n.address, "free", n) for n in root.getDelayFreeNodes()])
+		guarded("reuse pool", lambda: [put(n.address, "reuse pool", n) for n in root.getEvictedBlocks()])
+
+		def vs():
+			self.vs_nodes = sorted(root.getVirtualStorageNodes(), key=lambda n: n.pVirtualBlock)
+			for n in self.vs_nodes:
+				put(n.address, "reservation", n)
+		guarded("reservations", vs)
+		guarded("unused", lambda: walk_list("UnusedNodeList", "unused"))
+		guarded("free ranges", lambda: walk_list("GeneralizedFreeList", "free range", "GeneralizedFreeList"))
+
+		def specialized():
+			if not root.hasField("SpecializedFreeList"):
+				return
+			ptr = archValue(4, 8)
+			base = root.address + root._offset("SpecializedFreeList")
+			for i in range(root.SPECIALIZED_FREE_LISTS):
+				for entry in MnListEntry(base + i * 2 * ptr).walk():
+					put(entry, "free range")
+					if entry in self.roles:
+						self.free_lists.setdefault(entry, "SpecializedFreeList[%d]" % i)
+		guarded("specialized free ranges", specialized)
+		guarded("spare", lambda: put(self._rootPtr("NodeToAllocate"), "spare"))
+
+	def _addReservations(self):
+		for idx, vs in enumerate(self.vs_nodes):
+			def res_fields(addr, idx=idx, vs=vs):
+				return [("Reservation Index", "%d" % idx), ("_DPH_HEAP_BLOCK", _ptrUpper(vs.address))]
+			name = "reservation %d" % idx
+			self._add(vs.pVirtualBlock, vs.pVirtualBlock + vs.nVirtualBlockSize, "reservation", name,
+			          fields=res_fields, precise=False, view="-ucr", name=name)
+
+	def _addPools(self):
+		size = self.root.nodePoolSize()
+		if not size:
+			return
+		ra = self.root.address
+		starts = set([ra])
+		limit = self._rootPtr("PoolReservedLimit")
+		if limit > size and not (limit - size) & 0xfff:
+			starts.add(limit - size)
+		self.pools = sorted((s, s + size) for s in starts)
+		# A reservation holding its own record in its first pool-size bytes starts with a pool. The
+		# heap's first reservation keeps its record in the root's pool instead.
+		for vs in self.vs_nodes:
+			if vs.pVirtualBlock <= vs.address < vs.pVirtualBlock + size and self._poolOf(vs.address) is None:
+				starts.add(vs.pVirtualBlock)
+		self.pools = sorted((s, s + size) for s in starts)
+		extra = []
+		for page in sorted(set(a & ~0xfff for a in self.roles)):
+			if self._poolOf(page) is not None or (extra and page < extra[-1] + size):
+				continue
+			extra.append(page)
+		pools = sorted(self.pools + [(s, s + size) for s in extra])
+		# A pool never runs into the next one.
+		self.pools = [(s, min(e, pools[i + 1][0]) if i + 1 < len(pools) else e)
+		              for i, (s, e) in enumerate(pools)]
+		current = limit - size if (limit - size) in starts else 0
+		commit = self._rootPtr("PoolCommitLimit")
+		node_size = self.root.BLOCK_CLASS.size()
+
+		for idx, (start, end) in enumerate(self.pools):
+			def pool_fields(addr, start=start, end=end):
+				counts = {}
+				for a, role in self.roles.items():
+					if start <= a < end:
+						counts[role] = counts.get(role, 0) + 1
+				parts = ["%s %d" % (r, counts[r]) for r in self._ROLE_ORDER if counts.get(r)]
+				out = [("Nodes", "%d (%s)" % (sum(counts.values()), ", ".join(parts) or "none"))
+				       if counts else ("Nodes", "0"),
+				       ("Node Size", _sizeText(node_size))]
+				if start == current and commit:
+					out.append(("Committed Up To", _ptrUpper(commit)))
+				return out
+			name = "node pool %d" % idx
+			self._add(start, end, "node pool", name, fields=pool_fields, precise=False,
+			          view="-pageheap", name=name)
+
+	def _addNodes(self):
+		node_size = self.root.BLOCK_CLASS.size()
+		layout = self.root.BLOCK_CLASS._LAYOUT
+		for addr, role in self.roles.items():
+			if role in ("busy", "free", "reuse pool"):
+				continue           # part of the block's chunk view
+			node = self.records[addr]
+
+			def node_fields(q, node=node, role=role):
+				out = [("Field", _layoutFieldAt(layout, q - node.address, self._LINK_NAMES.get(role, ""))),
+				       ("Flags", "0x%08x [%s]" % (node.Flags, _phFlagNames(node.Flags, _DPH_BLOCK_FLAG_NAMES)))]
+				span = "%s - %s" % (_ptrUpper(node.pVirtualBlock),
+				                    _ptrUpper(node.pVirtualBlock + node.nVirtualBlockSize))
+				if role == "reservation":
+					out += [("Reservation", span), ("Reservation Size", _sizeText(node.nVirtualBlockSize))]
+				elif role == "free range":
+					out += [("Free Range", span), ("Range Size", _sizeText(node.nVirtualBlockSize)),
+					        ("List", self.free_lists.get(node.address, "?"))]
+				return out
+			self._add(addr, addr + node_size, "_DPH_HEAP_BLOCK", "%s node" % role,
+			          fields=node_fields, view="-pageheap")
+			if role == "free range" and node.pVirtualBlock and node.nVirtualBlockSize:
+				def range_fields(q, node=node):
+					return [("_DPH_HEAP_BLOCK", _ptrUpper(node.address)),
+					        ("List", self.free_lists.get(node.address, "?"))]
+				self._add(node.pVirtualBlock, node.pVirtualBlock + node.nVirtualBlockSize,
+				          "free range", "free range", fields=range_fields, view="-ucr")
 
 
 class MnPageHeap(MnHeap):
@@ -23418,12 +24501,25 @@ class MnPageHeap(MnHeap):
 		if ranges:
 			return ranges
 		try:
-			for node in self.getRoot().getBusyNodes() + self.getRoot().getDelayFreeNodes():
+			for node in self.getRoot().getTrackedBlocks():
 				if node.pVirtualBlock and node.nVirtualBlockSize:
 					ranges.append((node.pVirtualBlock, node.nVirtualBlockSize))
 		except Exception:
 			pass
 		return ranges
+
+	def getStructureIndex(self):
+		"""This page heap's structure index (MnDphStructureIndex), built once and cached."""
+		if getattr(self, "_struct_index", None) is None:
+			self._struct_index = MnDphStructureIndex(self)
+		return self._struct_index
+
+	def findStructure(self, addr):
+		"""The innermost page-heap structure covering *addr*, or None. The page heap's own memory
+		only; the NormalHeap has its own index."""
+		if not self.claimsAddress(addr):
+			return None
+		return self.getStructureIndex().find(addr)
 
 	def classifyAddress(self, addr):
 		"""Explain what *addr* is inside this page heap.
@@ -23433,8 +24529,7 @@ class MnPageHeap(MnHeap):
 		if not addr:
 			return (None, info)
 
-		# A _DPH_HEAP_BLOCK record. Checked before the handle/root pages because the first node
-		# pool starts inside the root page, so a record there would otherwise read as bookkeeping.
+		# A block's _DPH_HEAP_BLOCK record: part of that block's view.
 		try:
 			rec = self.getRoot().findNodeByRecord(addr)
 		except Exception as e:
@@ -23449,18 +24544,21 @@ class MnPageHeap(MnHeap):
 				pass
 			info["record"] = True
 			info["verdict"] = "the _DPH_HEAP_BLOCK record (+0x%x) of the %s 0x%x-byte block at %s" % (
-				addr - rec.address, "freed" if rec.isQuarantined else "busy",
+				addr - rec.address, "freed" if rec.isFreed else "busy",
 				rec.nUserRequestedSize, _ptrUpper(rec.pUserAllocation))
 			return (ChunkParent.PAGEHEAP, info)
 
-		# Handle / root pages: page-heap bookkeeping, not user data.
-		root_addr = MnPageHeap.rootAddress(self.heapbase)
-		if self.heapbase <= addr < root_addr:
-			info["verdict"] = "inside the page-heap handle page (fake _HEAP, not user data)"
-			return (ChunkParent.PAGEHEAP, info)
-		if root_addr <= addr < root_addr + 0x1000:
-			info["verdict"] = "inside _DPH_HEAP_ROOT at %s (page-heap bookkeeping, +0x%x)" % (
-				_ptrUpper(root_addr), addr - root_addr)
+		# The page heap's own structures. None overlaps a block.
+		structure = None
+		try:
+			structure = self.findStructure(addr)
+		except Exception as e:
+			mndbg.dbgp("MnPageHeap.classifyAddress: structure lookup failed: %s" % str(e),
+			           errormode=False)
+		if structure is not None and structure.precise:
+			info["structure"] = structure
+			info["verdict"] = "inside the %s (%s) at %s, +0x%x" % (
+				structure.label, structure.kind, _ptrUpper(structure.start), addr - structure.start)
 			return (ChunkParent.PAGEHEAP, info)
 
 		# A tracked full block: the reservation includes the guard page, so an overflow lands here.
@@ -23476,6 +24574,15 @@ class MnPageHeap(MnHeap):
 			except Exception:
 				pass
 			info.update(self._describeFullBlockAddress(node, addr))
+			return (ChunkParent.PAGEHEAP, info)
+
+		# A container (a node pool, a reservation) with nothing more specific at the address.
+		if structure is not None:
+			info["structure"] = structure
+			info["verdict"] = "inside %s (%s - %s), %s" % (
+				structure.label, _ptrUpper(structure.start), _ptrUpper(structure.end),
+				"not in any record" if structure.kind == "node pool"
+				else "not part of any block (unused or released space)")
 			return (ChunkParent.PAGEHEAP, info)
 
 		# One of its reservations, but no block: space not handed out yet, or released.
@@ -23528,8 +24635,8 @@ class MnPageHeap(MnHeap):
 		vstart, vend = node.getSpan()
 		guard = node.guardStart()
 		leading = node.getGuardSide() == "leading"
-		freed = node.isQuarantined
-		state = "freed (quarantined)" if freed else "busy"
+		freed = node.isFreed
+		state = ("freed (reuse pool)" if node.isEvicted else "freed (quarantined)") if freed else "busy"
 		hdr_addr = node.getBlockInformationAddress()
 		hdr_size = MnDphBlockInformation.size()
 
@@ -23753,25 +24860,35 @@ class MnUCRDescriptor:
 	def __init__(self, address, size):
 		self.address = address
 		self.size    = size
+		self.descriptor = 0   # the _HEAP_UCR_DESCRIPTOR itself, when built from a list walk
 
 	@classmethod
 	def fromListEntry(cls, entry_ptr):
 		"""Construct from a ListEntry pointer (UCRList walker)."""
 		ai = MnPEB.getArch()
-		return cls(
+		ucr = cls(
 			readPtrSizeBytes(entry_ptr + cls._offsets["Address"][ai]),
 			readPtrSizeBytes(entry_ptr + cls._offsets["Size"][ai]),
 		)
+		ucr.descriptor = entry_ptr
+		return ucr
 
 	@classmethod
 	def fromSegmentEntry(cls, entry_ptr):
 		"""Construct from a SegmentEntry pointer (UCRSegmentList walker)."""
 		ai   = MnPEB.getArch()
 		body = entry_ptr - cls._offsets["SegmentEntry"][ai]
-		return cls(
+		ucr = cls(
 			readPtrSizeBytes(body + cls._offsets["Address"][ai]),
 			readPtrSizeBytes(body + cls._offsets["Size"][ai]),
 		)
+		ucr.descriptor = body
+		return ucr
+
+	@classmethod
+	def descriptorSize(cls):
+		"""sizeof(_HEAP_UCR_DESCRIPTOR): its last field, Size, is pointer-sized."""
+		return cls._offsets["Size"][MnPEB.getArch()] + archValue(4, 8)
 
 	@property
 	def end(self):
@@ -23803,13 +24920,28 @@ class MnNTSegmentBase:
 		"""
 		return self.LastValidEntry
 
+	def _uncommittedRanges(self):
+		"""Sorted (start, end) of the segment's uncommitted ranges (none known at this level)."""
+		return []
+
 	def _walk(self):
-		"""Yield MnChunk instances by walking this segment's entries sequentially."""
+		"""Yield MnChunk instances by walking this segment's entries sequentially. The walk runs
+		up to LastValidEntry and steps over each uncommitted range: the chunks committed after a
+		hole belong to the segment just as much as the ones before it."""
 		mndbg.dbgp(get_current_function_name())
 		key     = self._encoding_key
 		hdr_off = archValue(0, 8)
 		current = self.FirstEntry
-		last    = self._last_committed_entry()
+		last    = self.LastValidEntry
+		ucrs    = self._uncommittedRanges()
+		ucr_starts = [s for s, _e in ucrs]
+
+		def ucr_end_at(addr):
+			"""End of the uncommitted range holding addr, or None when addr is committed."""
+			i = bisect.bisect_right(ucr_starts, addr) - 1
+			if i >= 0 and addr < ucrs[i][1]:
+				return ucrs[i][1]
+			return None
 		saved_prevsize = 0
 		walk_start = time.time()
 		next_progress_log = 5.0
@@ -23823,6 +24955,12 @@ class MnNTSegmentBase:
 			(self.LastValidEntry - self.FirstEntry) if self.LastValidEntry >= self.FirstEntry else 0, hdr_off, key))
 		consecutive_failures = 0
 		while current < last:
+			hole_end = ucr_end_at(current)
+			if hole_end is not None:
+				# An uncommitted range: the next entry starts where it ends, with no chunk before it.
+				current = hole_end
+				saved_prevsize = 0
+				continue
 			# prevsize is the PREVIOUS chunk's size (running), not the header field; capture before decode.
 			prevsize = saved_prevsize
 			try:
@@ -23842,12 +24980,15 @@ class MnNTSegmentBase:
 			itercnt += 1
 			yield chunk
 			flagtxt = chunk.flagtxt.lower()
+			step = (chunk.size * HEAPGRANULARITY) if chunk.size > 0 else HEAPGRANULARITY
 			if "last" in flagtxt:
 				last_flag_hits += 1
-				mndbg.dbgp("    Segment walk stop: LAST flag at %s after %d iterations (elapsed %.2fs)" % (
-					_ptrUpper(current), itercnt, time.time() - walk_start))
-				break
-			step = (chunk.size * HEAPGRANULARITY) if chunk.size > 0 else HEAPGRANULARITY
+				# LAST_ENTRY marks the end of a committed run; the segment goes on when an
+				# uncommitted range follows (the loop steps over it), and ends otherwise.
+				if ucr_end_at(current + step) is None:
+					mndbg.dbgp("    Segment walk stop: LAST flag at %s after %d iterations (elapsed %.2fs)" % (
+						_ptrUpper(current), itercnt, time.time() - walk_start))
+					break
 			if chunk.size == 0:
 				zero_size_steps += 1
 			if step > max_step:
@@ -23949,6 +25090,10 @@ class MnNTVistaSegment(MnNTSegmentBase):
 		if not ucrs:
 			return self.LastValidEntry
 		return min(ucr.address for ucr in ucrs)
+
+	def _uncommittedRanges(self):
+		"""Sorted (start, end) of the segment's uncommitted ranges, from its UCRSegmentList."""
+		return sorted((u.address, u.end) for u in self.getUCRDescriptors())
 
 	def __init__(self, segaddr, encoding_key=0):
 		self.address       = segaddr
@@ -24142,9 +25287,6 @@ class MnNTLFHCrtZoneBase(object):
 	  for carving _HEAP_SUBSEGMENT descriptors.
  	"""
 
-	FIRST_SLOT = 0x010
-	SLOT_STRIDE = 0x28
- 
 	_offsets = {"ListEntry": (0x000, 0x000)}
 
 	def _offset(self, name):
@@ -24155,13 +25297,15 @@ class MnNTLFHCrtZoneBase(object):
 		self.address = address
 
 	def firstSlot(self):
-		"""Address of the first carved subsegment slot in this zone."""
-		return self.address + self.FIRST_SLOT
+		"""Address of the first subsegment slot: the header end rounded up to the subsegment
+		alignment, +0x10 on x86 and +0x20 on x64."""
+		return self.address + archValue(0x10, 0x20)
 
 
 class MnNTVistaLFHCrtZone(MnNTLFHCrtZoneBase):
 	"""Vista/7/8 _LFH_BLOCK_ZONE: bump allocator with FreePointer + Limit; a slot is occupied iff
-	  slot_addr < FreePointer.
+	  slot_addr < FreePointer. The stride is _LFH_HEAP.ZoneBlockSize, which equals
+	  sizeof(_HEAP_SUBSEGMENT).
  	"""
 
 	_offsets = {
@@ -24176,13 +25320,18 @@ class MnNTVistaLFHCrtZone(MnNTLFHCrtZoneBase):
 
 
 class MnNT10LFHCrtZone(MnNTLFHCrtZoneBase):
-	"""Win8.1/10/11 _LFH_BLOCK_ZONE."""
+	"""Win8.1/10/11 _LFH_BLOCK_ZONE: index allocator."""
 
-	SLOT_COUNT  = 25
 	_offsets = {
 		"ListEntry": (0x000, 0x000),
 		"NextIndex": (0x008, 0x010),
 	}
+
+	def slotCount(self):
+		"""Subsegment slots in a zone: 25 on x86, 15 on x64, on every build from Win8.1 on. A zone
+		is a 0x3F8 / 0x3F0-byte heap-internal allocation. NextIndex is the next slot to hand out
+		and keeps counting once the zone is full."""
+		return archValue(25, 15)
 
 	def nextIndex(self):
 		"""Count of carved slots in this zone. None if unreadable."""
@@ -24645,7 +25794,7 @@ class MnNTLFHBase(object):
 		"""_HEAP_SUBSEGMENT descriptors carved inside ONE zone."""
 		out = []
 		zone = MnNTVistaLFHCrtZone(zone_addr)
-		stride = (getattr(self, "ZoneBlockSize", 0) or 0) or zone.SLOT_STRIDE
+		stride = (getattr(self, "ZoneBlockSize", 0) or 0) or self._subsegment_class.structSize()
 		free_ptr = zone.freePointer()
 		if not stride or not free_ptr:
 			return out
@@ -24845,6 +25994,36 @@ class MnNTLFHBase(object):
 				return True
 		return False
 
+	# Sanity bound on the LFH reservation read from _LFH_HEAP.ReservedAddressLimit.
+	_MAX_RESERVATION = 0x4000000
+
+	def localDataSize(self):
+		"""sizeof(_HEAP_LOCAL_DATA). On Vista/7 it holds the SegmentInfo[] LSI array inline; from
+		Win8 it ends with the 4-byte DeleteRateThreshold and is aligned by its _SLIST_HEADER
+		(0x18 x86 / 0x30 x64)."""
+		ld_cls = self._localdata_class
+		if hasattr(ld_cls, "segmentInfoOffset"):
+			return ld_cls.segmentInfoOffset() + self._n_buckets * self._segmentinfo_class.lsiStride()
+		return _structSizeFromOffsets(ld_cls._offsets, 4, align=archValue(8, 16))
+
+	def structEnd(self):
+		"""End of the _LFH_HEAP structure: it closes with its _HEAP_LOCAL_DATA."""
+		if self.LocalData:
+			return self.LocalData + self.localDataSize()
+		return self.address + 0x1000 if self.address else 0
+
+	def getRegion(self):
+		"""(start, end) of the LFH's own memory: the _LFH_HEAP and, from Win8, the reservation the
+		_HEAP_LOCAL_SEGMENT_INFO arrays are carved from after it (up to ReservedAddressLimit). That
+		reservation lies outside the heap's segments. (0, 0) without an LFH."""
+		if not self.address:
+			return (0, 0)
+		end = self.structEnd()
+		limit = getattr(self, "ReservedAddressLimit", 0) or 0
+		if end < limit <= self.address + self._MAX_RESERVATION:
+			end = limit
+		return (self.address, end)
+
 	def getSubSegmentForAddress(self, addr):
 		"""The subsegment whose UserBlocks region contains addr, or None (floor lookup, robust
 		against a corrupt/oversized BlockCount producing an overlapping lower range).
@@ -24863,7 +26042,7 @@ class MnNTLFHBase(object):
 			ub = ss.UserBlocks
 			if ub == 0 or ub > addr:
 				continue
-			end = ub + ss.BlockCount * ss.BlockSize * HEAPGRANULARITY
+			end = ss.getRange()[1] or (ub + ss.BlockCount * ss.BlockSize * HEAPGRANULARITY)
 			if addr >= end:
 				continue
 			if best_ss is None or ub > best_ss.UserBlocks:
@@ -25177,8 +26356,8 @@ class MnNT8LFH(MnNTLFHBase):
 		return self._is81plus
 
 	def _zoneSlotSubSegments(self, zone_addr, seen):
-		"""NextIndex zone variant (MnNT10LFHCrtZone): slots at zone.firstSlot()+i*SLOT_STRIDE for
-		i in [0, min(NextIndex, SLOT_COUNT)) on Win8.1/10/11; Win8 falls back to the base
+		"""NextIndex zone variant (MnNT10LFHCrtZone): slots at zone.firstSlot()+i*sizeof(subsegment) for
+		i in [0, min(NextIndex, slotCount())) on Win8.1/10/11; Win8 falls back to the base
 		bump-allocator variant (FreePointer/Limit + ZoneBlockSize stride)."""
 		if not self._zoneUsesNextIndex():
 			return super(MnNT8LFH, self)._zoneSlotSubSegments(zone_addr, seen)
@@ -25187,10 +26366,11 @@ class MnNT8LFH(MnNTLFHBase):
 		next_index = zone.nextIndex()
 		if not next_index:
 			return out
-		count = min(next_index, zone.SLOT_COUNT)
+		count = min(next_index, zone.slotCount())
 		first_slot = zone.firstSlot()
+		stride = self._subsegment_class.structSize()
 		for i in range(count):
-			ss = self._wrapZoneSubSegment(first_slot + i * zone.SLOT_STRIDE, seen)
+			ss = self._wrapZoneSubSegment(first_slot + i * stride, seen)
 			if ss is not None:
 				out.append(ss)
 		return out
@@ -25274,8 +26454,8 @@ class ChunkState:
 	          subsegment's DelayFreeList. A classic use-after-free-window indicator; reported as a
 	          distinct state, NOT folded into FREE. Vista/7 have no DelayFreeList.
 	QUARANTINED - Page heap only: freed by the application but NOT released -- the block sits in
-	          the engine's delay-free queue with its pages made no-access, so any use-after-free
-	          touch faults immediately. Distinct from FREE (the memory is not reusable yet) and
+	          the engine's delay-free queue, or once evicted from it on the reuse list, with its
+	          pages made no-access, so any use-after-free touch faults immediately. Distinct from FREE (the memory is not reusable yet) and
 	          from DELAYED (which LFH counts as busy); its user data is unreadable by design.
 	UNKNOWN - State could not be determined key-free (e.g. Win8+ subsegment whose BusyBitmap is
 	          unreadable). Reported rather than guessed, so it is never silently mislabeled BUSY/FREE.
@@ -25330,6 +26510,13 @@ class MnNTLFHSubSegmentBase(object):
 	_cipher_era = "classic"
 
 	_interlockseq_class = MnNTVistaLFHInterlockSeq
+
+	@classmethod
+	def structSize(cls):
+		"""sizeof(_HEAP_SUBSEGMENT), also the slot stride of a subsegment zone: 0x20 / 0x30 on
+		Vista/7, 0x28 / 0x40 on Win8+ (x86 / x64)."""
+		ptr = archValue(4, 8)
+		return _structSizeFromOffsets(cls._offsets, ptr, align=2 * ptr)
 
 	def _offset(self, name):
 		"""Arch-appropriate _HEAP_SUBSEGMENT field offset for *name* (MnNTHeap accessor convention)."""
@@ -25653,15 +26840,27 @@ class MnNTLFHSubSegmentBase(object):
 		k = (enc ^ stride_and_offset ^ (lfh_base & 0xFFFFFFFF) ^ (ud.address & 0xFFFFFFFF)) & 0xFFFFFFFF
 		return k
 
-	def getRange(self):
-		"""Return (start, end) memory range covered by this subsegment's UserBlocks.
+	# A _HEAP_USERDATA_HEADER is 0x10-0x40 bytes plus its busy bitmap; a decoded first block further
+	# out than this is a bad EncodedOffsets decode, not a header.
+	_MAX_USERDATA_HEADER = 0x1000
 
-		Uses UserBlocks directly (same as _walkLFHSubSegmentRanges) to avoid
-		dependence on EncodedOffsets / first_block_addr decoding.
-		"""
+	def getRange(self):
+		"""(start, end) of this subsegment's UserBlocks: the _HEAP_USERDATA_HEADER up to the end
+		of the last block, first_block_addr + BlockCount * BlockSize. Without a decoded header,
+		UserBlocks + BlockCount * BlockSize (one header short)."""
 		if not self.isValid():
 			return (0, 0)
-		return (self.UserBlocks, self.UserBlocks + self.BlockCount * self.BlockSize * HEAPGRANULARITY)
+		span = self.BlockCount * self.BlockSize * HEAPGRANULARITY
+		end = self.UserBlocks + span
+		try:
+			ud = self.getUserBlock()
+			first = getattr(ud, "first_block_addr", 0) if ud is not None and not ud.corrupted else 0
+			if self.UserBlocks < first <= self.UserBlocks + self._MAX_USERDATA_HEADER:
+				end = first + span
+		except Exception as e:
+			mndbg.dbgp("getRange: UserBlocks header of subsegment 0x%x: %s" % (self.address, str(e)),
+			           errormode=False)
+		return (self.UserBlocks, end)
 
 	def getChunkAt(self, address):
 		"""Return an MnChunk for the LFH slot containing *address*, or None."""
@@ -25674,11 +26873,12 @@ class MnNTLFHSubSegmentBase(object):
 		first_block = ud.first_block_addr
 		if stride == 0:
 			return None
+		# The _HEAP_USERDATA_HEADER before the first block and the slack after the last are no block.
+		if address < first_block:
+			return None
 		idx = (address - first_block) // stride
-		if idx < 0:
-			idx = 0
-		elif idx >= self.BlockCount:
-			idx = self.BlockCount - 1
+		if idx >= self.BlockCount:
+			return None
 		block_start = first_block + idx * stride
 		info = ud.getBlockBitmapInfo(address)
 		if info is not None:
@@ -26909,67 +28109,6 @@ class MnChunk(object):
 			return ChunkState.BUSY
 		return ChunkState.FREE
 
-	@classmethod
-	def walk(cls, first_entry, last_valid_entry, heap, segment_base):
-		"""Yield MnChunk instances by walking sequentially through a segment."""
-		mndbg.dbgp(get_current_function_name())
-		key     = heap.getEncodingKey()
-		hdr_off = heap.getChunkHeaderDataOffset()
-		current = first_entry
-		saved_prevsize = 0
-		walk_start = time.time()
-		next_progress_log = 5.0
-		itercnt = 0
-		decode_failures = 0
-		zero_size_steps = 0
-		last_flag_hits = 0
-		max_step = 0
-		mndbg.dbgp("    MNChunk Segment walk start: seg=%s first=%s last=%s span=0x%x hdr_off=0x%x key=0x%x" % (
-			_ptrUpper(segment_base), _ptrUpper(first_entry), _ptrUpper(last_valid_entry),
-			(last_valid_entry - first_entry) if last_valid_entry >= first_entry else 0, hdr_off, key))
-		consecutive_failures = 0
-		while current < last_valid_entry:
-			prevsize = saved_prevsize
-			try:
-				chunk = cls.fromHeapEntry(current, key, hdr_off, heap.heapbase, segment_base, prevsize=prevsize)
-				consecutive_failures = 0
-			except Exception as e:
-				mndbg.dbgp("Decode error: %s" % str(e))
-				decode_failures += 1
-				consecutive_failures += 1
-				if consecutive_failures >= 16:
-					mndbg.dbgp("    Segment walk abort: %d consecutive decode failures at %s" % (
-						consecutive_failures, _ptrUpper(current)))
-					break
-				chunk = cls(current, "chunk", HEAPGRANULARITY, heap.heapbase, segment_base,
-				            0, prevsize, 0, 0, 0, 0)
-			saved_prevsize = chunk.size
-			itercnt += 1
-			yield chunk
-			flagtxt = chunk.flagtxt.lower()
-			if "last" in flagtxt:
-				last_flag_hits += 1
-				mndbg.dbgp("    Segment walk stop: LAST flag at %s after %d iterations (elapsed %.2fs)" % (
-					_ptrUpper(current), itercnt, time.time() - walk_start))
-				break
-			step = (chunk.size * HEAPGRANULARITY) if chunk.size > 0 else HEAPGRANULARITY
-			if chunk.size == 0:
-				zero_size_steps += 1
-			if step > max_step:
-				max_step = step
-			current += step
-			elapsed = time.time() - walk_start
-			if elapsed >= next_progress_log:
-				mndbg.dbgp("    Segment walk progress: seg=%s current=%s iterations=%d decode_failures=%d zero_steps=%d last_hits=%d elapsed=%.2fs" % (
-					_ptrUpper(segment_base), _ptrUpper(current), itercnt, decode_failures,
-					zero_size_steps, last_flag_hits, elapsed))
-				next_progress_log += 5.0
-		mndbg.dbgp("    Segment walk done: seg=%s iterations=%d decode_failures=%d zero_steps=%d last_hits=%d max_step=0x%x elapsed=%.2fs" % (
-			_ptrUpper(segment_base), itercnt, decode_failures, zero_size_steps, last_flag_hits,
-			max_step, time.time() - walk_start))
-
-		interruptMona()
-
 	@staticmethod
 	def _normalizeFillPatterns(patterns):
 		"""Normalize the *patterns* argument into an ordered [(label, set-of-word-values)].
@@ -27179,7 +28318,7 @@ class MnDphChunk(MnChunk):
 		span_end = node.guardStart() if not node.getGuardSide() == "leading" else (user + req)
 		total = span_end - chunkptr if span_end > chunkptr else (hdr_size + req)
 		size_units = (total + HEAPGRANULARITY - 1) // HEAPGRANULARITY if HEAPGRANULARITY else 0
-		busy = not node.isQuarantined
+		busy = not node.isFreed
 		heapbase = 0
 		try:
 			if node.root is not None and node.root.heap is not None:
@@ -27253,7 +28392,7 @@ class MnDphChunk(MnChunk):
 	def getState(self):
 		"""BUSY, or QUARANTINED for a block the app freed that has not been released yet."""
 		node = getattr(self, "node", None)
-		if node is not None and node.isQuarantined:
+		if node is not None and node.isFreed:
 			return ChunkState.QUARANTINED
 		# Light blocks have no record; their stamps carry the state instead.
 		hdr = getattr(self, "light_header", None)
@@ -27272,10 +28411,10 @@ class MnDphChunk(MnChunk):
 
 	@property
 	def data(self):
-		"""User bytes, or None. None for a quarantined block (pages are PAGE_NOACCESS) -- by
-		design, not failure; do not read it as "empty chunk"."""
+		"""User bytes, or None. None for a freed block (pages are PAGE_NOACCESS) -- by design, not
+		failure; do not read it as "empty chunk"."""
 		node = getattr(self, "node", None)
-		if node is not None and node.isQuarantined:
+		if node is not None and node.isFreed:
 			return None
 		return MnChunk.data.fget(self)
 
@@ -39933,8 +41072,8 @@ def _infoContentLines(address, heap_ctx):
 	lines = ["", "[+] Content:"]
 	chunk = (heap_ctx or {}).get("state_chunk")
 	if isinstance(chunk, MnChunk):
-		if _isPageHeapChunk(chunk) and chunk.node.isQuarantined:
-			lines.append("    (not readable: a quarantined block's pages are no-access)")
+		if _isPageHeapChunk(chunk) and chunk.node.isFreed:
+			lines.append("    " + _phNoAccessText(chunk.node))
 			return lines
 		try:
 			found, _m = _heapChunkContentLines(chunk, minstringlen=8)
@@ -47888,7 +49027,9 @@ def _heapShowSummary(mHeap, logfile=None, loghandle=None, extended=False, heapid
 	FreeList, ListHints, LFH state + buckets, and VABlocks -- each as its own block.
 
 	extended (from `!mona heap -extend`) expands sections that show only counts/min-max in the
-	plain summary into full per-entry tables (currently: FreeList).
+	plain summary into full per-entry tables (currently: FreeList). A page heap shows only its
+	handle and chunk counts in the plain summary and adds its identity block under -extend (see
+	_heapShowPageHeapSummary).
 
 	When a logfile is given, the (fixed-width, column-aligned) report is captured and written
 	to the .md log under a `## Heap <base>` heading inside a ```text fence so it renders
@@ -47898,36 +49039,42 @@ def _heapShowSummary(mHeap, logfile=None, loghandle=None, extended=False, heapid
 	_kind = " (%s)%s" % (_heapKindLabel(mHeap), " [Default]" if heapbase == getDefaultProcessHeap() else "")
 	tag = " - %s%s" % (clickHeapWinDBG(heapbase, "nt", "Heap %d" % heapidx), _kind)
 	tag_plain = " - Heap %d%s" % (heapidx, _kind)
+	_heapTeeToLog(lambda: _heapShowSummaryBody(mHeap, heapbase, tag, extended=extended),
+	              logfile, loghandle, "## Heap %s%s" % (_ptrUpper(heapbase), tag_plain))
 
-	# Tee console output into a buffer for the log file (pattern used by _renderChunkDetailsTable).
-	_captured = []
-	_orig_log = dbg.log
-	_do_capture = bool(logfile) and bool(loghandle)
-	if _do_capture:
-		def _tee(msg="", *a, **kw):
-			try:
-				# Console keeps DML (<b>..</b>); the .md fence gets the tags stripped so they
-				# don't render literally.
-				_captured.append(stripTags(ensure_text(msg)))
-			except Exception:
-				pass
-			_orig_log(msg, *a, **kw)
-		dbg.log = _tee
-	try:
-		_heapShowSummaryBody(mHeap, heapbase, tag, extended=extended)
-	finally:
-		if _do_capture:
-			dbg.log = _orig_log
 
-	if _do_capture:
+def _heapTeeToLog(render, logfile, loghandle, heading):
+	"""Run render(), whose output goes through plain dbg.log, and write that output to the .md log
+	verbatim under `heading` inside a ```text fence, so its column alignment survives (the
+	line-by-line markdown of _heapLog would not keep it). Console output is unchanged; with no
+	log, render() just runs."""
+	if not (bool(logfile) and bool(loghandle)):
+		render()
+		return
+	captured = []
+	orig_log = dbg.log
+
+	def _tee(msg="", *a, **kw):
 		try:
-			logfile.write("## Heap %s%s" % (_ptrUpper(heapbase), tag_plain), loghandle)
-			_writeMarkdownTextFenceStart(logfile, loghandle)
-			for line in _captured:
-				logfile.write(line, loghandle)
-			_writeMarkdownTextFenceEnd(logfile, loghandle)
+			# Console keeps DML (<b>..</b>); the .md fence gets the tags stripped so they
+			# don't render literally.
+			captured.append(stripTags(ensure_text(msg)))
 		except Exception:
 			pass
+		orig_log(msg, *a, **kw)
+	dbg.log = _tee
+	try:
+		render()
+	finally:
+		dbg.log = orig_log
+	try:
+		logfile.write(heading, loghandle)
+		_writeMarkdownTextFenceStart(logfile, loghandle)
+		for line in captured:
+			logfile.write(line, loghandle)
+		_writeMarkdownTextFenceEnd(logfile, loghandle)
+	except Exception:
+		pass
 
 
 _DPH_BLOCK_FLAG_NAMES = (
@@ -48082,21 +49229,32 @@ def _phBlockChecks(chunk):
 	return lines
 
 
-# How a freed full page-heap block's state reads: it is free, and held in the quarantine.
+# How a freed full page-heap block's state reads: it is free, and held in the quarantine or, once
+# evicted, on the reuse list.
 _PH_STATE_QUARANTINED = "FREE [QUARANTINED]"
+_PH_STATE_REUSE_POOL = "FREE [REUSE POOL]"
+
+
+def _phNoAccessText(node):
+	"""Why a freed full block's data cannot be shown."""
+	return "(not readable: a %s block's pages are no-access)" % (
+		"reuse-pool" if node.isEvicted else "quarantined")
 
 
 def _phNodeStateText(node):
 	"""Display state of a full page-heap block record."""
+	if node.isEvicted:
+		return _PH_STATE_REUSE_POOL
 	return _PH_STATE_QUARANTINED if node.isQuarantined else ChunkState.BUSY.upper()
 
 
 def _chunkStateText(chunk):
-	"""Display state of any chunk. A freed full page-heap block reads FREE [QUARANTINED]; every
-	other chunk shows its state as is."""
+	"""Display state of any chunk. A freed full page-heap block reads FREE [QUARANTINED] or FREE
+	[REUSE POOL]; every other chunk shows its state as is."""
 	state = chunk.getState()
-	if state == ChunkState.QUARANTINED and getattr(chunk, "node", None) is not None:
-		return _PH_STATE_QUARANTINED
+	node = getattr(chunk, "node", None)
+	if state == ChunkState.QUARANTINED and node is not None:
+		return _phNodeStateText(node)
 	return state.upper()
 
 
@@ -48155,7 +49313,7 @@ def _phBlockRow(node, with_tail=True):
 
 def _phPrintBlockTables(tables, logfile=None, loghandle=None):
 	"""Print full page-heap blocks as one table per population -- (title, nodes, with_tail) --
-	with the same columns everywhere: `heap -extend` and `heap -pageheap` both use this. Freed
+	with the same columns everywhere: `heap -chunks -extend` and `heap -pageheap` both use this. Freed
 	blocks' pages are no-access, so their tables have no tail columns."""
 	for title, nodes, with_tail in tables:
 		headers = ["Index", "DPH_HEAP_BLOCK", "UserPtr", "Base", "Top", "UserSize", "Size", "Flags"]
@@ -48183,7 +49341,7 @@ def _phPrintBlockTables(tables, logfile=None, loghandle=None):
 
 
 def _heapShowPageHeapChunkTables(mHeap, root):
-	"""-extend: one table per population -- Busy, Free (the quarantine), Reuse Pool (the
+	"""-chunks -extend: one table per population -- Busy, Free (the quarantine), Reuse Pool (the
 	quarantined blocks prepared for reuse, so a subset of Free). Each matches its count in the
 	Chunks block above."""
 	try:
@@ -48197,15 +49355,33 @@ def _heapShowPageHeapChunkTables(mHeap, root):
 	                     ("Reuse Pool", pool, False)])
 
 
-def _heapShowPageHeapSummary(mHeap, heapbase, extended=False):
-	"""Summary for a page heap. The handle has no NT structures of its own, so this reports the
-	handle/root identity, the mode and targeting flags, and points at the standard heap that serves
-	the light path (itself listed as a heap)."""
+_PH_SUMMARY_VIEWS = ("summary", "extended", "chunks")
+
+
+def _heapShowPageHeapSummary(mHeap, heapbase, view="summary"):
+	"""Summary for a page heap, at one of three depths (_PH_SUMMARY_VIEWS):
+
+	  "summary"   `heap`                  the handle and the chunk counts
+	  "extended"  `heap -extend`          + the handle's flags, the _DPH_HEAP_ROOT identity, mode
+	              `heap -chunks`            and targeting flags, and the standard heap serving the
+	                                        light path (itself listed as a heap)
+	  "chunks"    `heap -chunks -extend`  + the creation stack, one table per block population,
+	                                        the UCRs
+
+	The handle has no NT structures of its own, so none of them reports NT sections."""
+	if view not in _PH_SUMMARY_VIEWS:
+		view = "summary"
 	root = None
 	try:
 		root = mHeap.getRoot()
 	except Exception as e:
 		dbg.log("    [-] Failed to read _DPH_HEAP_ROOT: %s" % str(e))
+
+	if view == "summary":
+		dbg.log("    Handle              : %s" % _ptrUpper(heapbase))
+		if root is not None:
+			_heapShowPageHeapCounts(mHeap, root)
+		return
 
 	# -- Handle (the fake _HEAP the application holds) --
 	try:
@@ -48257,14 +49433,25 @@ def _heapShowPageHeapSummary(mHeap, heapbase, extended=False):
 		dbg.log("    Standard Heap       : (none)")
 
 	# Where this page heap itself was created -- useful when several heaps look alike.
-	if extended and root.CreateStackTrace:
+	if view == "chunks" and root.CreateStackTrace:
 		dbg.log("")
-		# Every frame: the extended view is the one place the whole creation stack is wanted.
+		# Every frame: -chunks -extend is the one place the whole creation stack is wanted.
 		_phShowTrace("Creation Trace Entry", root.CreateStackTrace, limit=None,
 		             indent="    ", width=20)
 
-	# -- Chunks -- one count per population. A note is added only when the structure disagrees
-	# with itself, so a truncated or inconsistent walk is visible instead of just looking small.
+	_heapShowPageHeapCounts(mHeap, root)
+
+	if view == "chunks":
+		_heapShowPageHeapChunkTables(mHeap, root)
+		dbg.log("")
+		dbg.log("-" * 60)
+		_heapShowPageHeapUCR(mHeap)
+
+
+def _heapShowPageHeapCounts(mHeap, root):
+	"""The Chunks block of the page-heap summary: one count per population. A note is added only
+	when the structure disagrees with itself, so a truncated or inconsistent walk is visible
+	instead of just looking small."""
 	dbg.log("")
 	dbg.log("    Chunks:")
 	try:
@@ -48281,13 +49468,13 @@ def _heapShowPageHeapSummary(mHeap, heapbase, extended=False):
 	try:
 		quar = mHeap.getQuarantinedChunks()
 		if not getattr(root, "delay_available", False):
-			dbg.log("      Freed             : (queue not located)")
+			dbg.log("      Free              : (queue not located)")
 		else:
 			claimed = getattr(root, "delay_count_expected", 0)
 			note = ("  ** queue count %d **" % claimed) if claimed and claimed != len(quar) else ""
-			dbg.log("      Freed             : %d%s" % (len(quar), note))
+			dbg.log("      Free              : %d%s" % (len(quar), note))
 	except Exception as e:
-		dbg.log("      Freed             : [-] %s" % str(e))
+		dbg.log("      Free              : [-] %s" % str(e))
 	try:
 		light = mHeap.getLightChunks()
 		_lb = len([c for c in light.values() if c.getState() == ChunkState.BUSY])
@@ -48304,12 +49491,6 @@ def _heapShowPageHeapSummary(mHeap, heapbase, extended=False):
 	except Exception as e:
 		dbg.log("      Reuse Pool        : [-] %s" % str(e))
 
-	if extended:
-		_heapShowPageHeapChunkTables(mHeap, root)
-		dbg.log("")
-		dbg.log("-" * 60)
-		_heapShowPageHeapUCR(mHeap)
-
 
 def _heapShowSummaryBody(mHeap, heapbase, tag, extended=False):
 	"""Console rendering for _heapShowSummary (kept separate so the summary can be captured
@@ -48321,7 +49502,9 @@ def _heapShowSummaryBody(mHeap, heapbase, tag, extended=False):
 	dbg.log("")
 
 	if mHeap.getHeapType() == HeapType.PAGE:
-		_heapShowPageHeapSummary(mHeap, heapbase, extended=extended)
+		# `heap` is the handle and counts; `heap -extend` (and `heap -chunks`) adds the identity
+		# block. The block tables, creation stack and UCRs are `heap -chunks -extend`.
+		_heapShowPageHeapSummary(mHeap, heapbase, view="extended" if extended else "summary")
 		return
 
 	# -- Flags --  (raw value + [names])
@@ -50676,7 +51859,7 @@ _HEAP_TYPE_LABELS = {
 	HeapType.SEGMENT: "Segment Heap",
 	HeapType.PAGE:    "Page Heap",
 }
-_HEAP_SOURCE_LABELS = {"peb": "PEB Walk", "scan": "Scan"}
+_HEAP_SOURCE_LABELS = {"peb": "PEB Walk", "scan": "Scan", "dph": "DPH List"}
 
 
 def _heapKindLabel(mHeap):
@@ -50724,6 +51907,26 @@ def _heapDisplayRows(allheaps):
 	return rows
 
 
+def _heapFocusRows(rows, bases, with_child=False):
+	"""The rows of _heapDisplayRows that a view scoped to `bases` lists, in list order.
+
+	`with_child` adds, under a page heap, the heap serving its light path (its nested row): the
+	other half of the same allocator. A nested heap shown without its parent moves to the top
+	level, since the parent it would hang off is not in the list."""
+	wanted = set(bases)
+	focus = []
+	parent_in = False
+	for base, nested, listed in rows:
+		if not nested:
+			take = base in wanted
+			parent_in = take
+		else:
+			take = base in wanted or (with_child and parent_in)
+		if take:
+			focus.append((base, nested and parent_in, listed))
+	return focus
+
+
 def _heapListLine(base, nested=False, listed=True):
 	"""One line of the heap list: (text, highlight).
 
@@ -50750,6 +51953,7 @@ def _heapListLine(base, nested=False, listed=True):
 	except Exception:
 		htype = HeapType.UNKNOWN
 	parts.append("[%s]" % _HEAP_TYPE_LABELS.get(htype, "Unknown Heap"))
+	off_list = False
 	if not listed:
 		parts.append("(not enumerated)")
 	else:
@@ -50757,8 +51961,24 @@ def _heapListLine(base, nested=False, listed=True):
 			tag = mnproc.getPEB().getHeapTag(base)
 		except Exception:
 			tag = None
-		if tag:
-			parts.append("(%s)" % _HEAP_SOURCE_LABELS.get(tag, tag))
+		sources = [_HEAP_SOURCE_LABELS.get(tag, tag)] if tag else []
+		# A page heap on the DPH list adds that source; one missing from a fully walked list is
+		# flagged.
+		if htype == HeapType.PAGE:
+			try:
+				dph = mnproc.getPEB().getPageHeapList()
+			except Exception:
+				dph = None
+			if dph is not None and dph.walked:
+				if dph.contains(base):
+					if tag != "dph":
+						sources.append(_HEAP_SOURCE_LABELS["dph"])
+				else:
+					off_list = True
+		if sources:
+			parts.append("(%s)" % ", ".join(sources))
+		if off_list:
+			parts.append("[not on DPH list]")
 
 	# Corruption is not a property, it is an alarm: it stays on the line and highlights it.
 	corrupted = ""
@@ -50777,7 +51997,19 @@ def _heapListLine(base, nested=False, listed=True):
 			corrupted = " ** CORRUPTED ** (type: %s%s)" % (htype, sigdetail)
 	except Exception:
 		pass
-	return (" ".join(parts) + corrupted, 1 if corrupted else 0)
+	return (" ".join(parts) + corrupted, 1 if (corrupted or off_list) else 0)
+
+
+def _heapPageHeapListProblems():
+	"""Lines for what did not add up on verifier's page-heap list (empty when it is consistent)."""
+	try:
+		dph = mnproc.getPEB().getPageHeapList()
+	except Exception as e:
+		mndbg.dbgp("_heapPageHeapListProblems: %s" % str(e), errormode=False)
+		return []
+	if dph is None:
+		return []
+	return ["    [!] DPH list: %s" % p for p in dph.problems]
 
 
 def _heapChunkParentStr(chunk):
@@ -51416,8 +52648,7 @@ def _renderPageHeapNeighbours(node, root, neighbour_count=1, indent="      "):
 	"""Prev / -> / Next blocks by address among every full block of the heap, busy or freed."""
 	lines = ["%sNeighbours:" % indent]
 	try:
-		nodes = sorted(root.getBusyNodes() + root.getDelayFreeNodes(),
-		               key=lambda n: n.pVirtualBlock)
+		nodes = sorted(root.getTrackedBlocks(), key=lambda n: n.pVirtualBlock)
 	except Exception:
 		return lines
 	pos = next((i for i, n in enumerate(nodes) if n.address == node.address), None)
@@ -51474,7 +52705,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 	node = chunk.node
 	root = node.root
 	g = _phBlockGeometry(node)
-	freed = node.isQuarantined
+	freed = node.isFreed
 	lines = []
 
 	def field(name, value):
@@ -51487,7 +52718,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 	state = chunk.getState()
 	field("State", _chunkStateText(chunk))
 	field("Flags", "0x%08x [%s]" % (node.Flags, _phFlagNames(node.Flags, _DPH_BLOCK_FLAG_NAMES)))
-	if freed:
+	if node.isQuarantined:
 		# A quarantined block also carries its delay-queue entry's flags -- a separate field,
 		# and where reuse-pool membership (Lookaside) is recorded.
 		ef = node.getDelayEntryFlags()
@@ -51502,7 +52733,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 		field("Tail (Data)", "%s (%s)" % (_ptrUpper(g["tail"]), _phTailData(g)))
 	vs = node.nVirtualBlockSize
 	field("Virt Size", "0x%x (%d)" % (vs, vs))
-	# The stamps live in the block header, which a quarantined block's no-access pages hide, so
+	# The stamps live in the block header, which a freed block's no-access pages hide, so
 	# they are shown only when the block is busy.
 	if not freed:
 		hdr = node.getBlockInformation()
@@ -51526,7 +52757,7 @@ def _renderPageHeapChunkBody(chunk, neighbour_count=1, indent="      ", width=19
 	elif handle:
 		field("Trace Entry", "%s (unresolved)" % _ptrUpper(handle))
 	else:
-		field("Trace Entry", _phNoTraceReason(root))
+		field("Trace Entry", _phNoTraceReason(root, node))
 	lines.append("")
 	if root is not None:
 		lines.extend(_renderPageHeapNeighbours(node, root, neighbour_count, indent=indent))
@@ -52030,13 +53261,13 @@ def _heapShowChunkView(mHeap, chunk, addr=None, data_mode="none", find=None, nei
 	else:
 		parent_details = _renderParentDetails(chunk, mHeap, neighbour_count)
 	show_data = data_mode != "none"
-	# A quarantined block's pages are no-access: there is no data to dump or analyse.
-	no_access = page_block and chunk.node.isQuarantined
+	# A freed block's pages are no-access: there is no data to dump or analyse.
+	no_access = page_block and chunk.node.isFreed
 	data_console = []
 	if show_data and no_access:
 		show_data = False
 		data_console = ["", "    " + "-" * 60, "", "    [ Data ]",
-		                "      (not readable: a quarantined block's pages are no-access)"]
+		                "      " + _phNoAccessText(chunk.node)]
 	elif show_data:
 		data_console = _renderDataSection(chunk, mHeap, max_bytes=0x200 if data_mode == "capped" else None)
 
@@ -52240,15 +53471,18 @@ def _heapShowChunksByAddress(mHeap, parent_filter=None, logfile=None, loghandle=
 	_heapLog("", logfile, loghandle)
 
 
-def _phNoTraceReason(root):
+def _phNoTraceReason(root, node=None):
 	"""Why a block has no trace entry. Capture is gated by ExtraFlags bit 0x2; with it set, a
 	missing entry means the block was allocated or freed before trace capture started -- the
-	earliest blocks of a process have none, and every later one does."""
+	earliest blocks of a process have none, and every later one does -- or, for a block on the
+	reuse list, that eviction released it."""
 	try:
 		if root is not None and not (root.ExtraFlags & 0x2):
 			return "(none: stack traces are off for this heap, ExtraFlags bit 0x2 clear)"
 	except Exception:
 		pass
+	if node is not None and node.isEvicted:
+		return "(none: released when the block left the quarantine for the reuse pool)"
 	return "(none recorded: this block predates stack-trace capture)"
 
 
@@ -52306,6 +53540,28 @@ def _heapShowPageHeapChunkAt(mHeap, addr, data_mode="none", find=None, neighbour
 		mndbg.dbgp("_heapShowPageHeapChunkAt: lookup failed: %s" % str(e), errormode=False)
 	chunk = node.getChunk() if node is not None else None
 	if chunk is None:
+		# The page heap's own structures get the structure view.
+		try:
+			found = mHeap.findStructure(addr)
+		except Exception as e:
+			mndbg.dbgp("_heapShowPageHeapChunkAt: structure lookup: %s" % str(e), errormode=False)
+			found = None
+		if found is not None:
+			_heapShowStructure(mHeap, found, addr, logfile=logfile, loghandle=loghandle)
+			return
+		# A management structure of the NormalHeap (its _HEAP, a segment header, ...) gets the
+		# structure view of that heap; a light block or anything else gets the verdict below.
+		try:
+			nh = mHeap.getNormalHeapObject()
+			if nh is not None and nh.ownsAddress(addr):
+				kind, found = _heapResolveAddress(nh, addr)
+				if kind == "structure":
+					_heapShowStructure(nh, found, addr, page_heap=mHeap.heapbase,
+					                   logfile=logfile, loghandle=loghandle)
+					return
+		except Exception as e:
+			mndbg.dbgp("_heapShowPageHeapChunkAt: NormalHeap structure lookup: %s" % str(e),
+			           errormode=False)
 		try:
 			_parent, info = mHeap.classifyAddress(addr)
 			verdict = info.get("verdict") or "not inside any block this page heap is tracking"
@@ -52361,13 +53617,13 @@ def _phHeapOverviewLines(mHeap, root, light=None):
 	try:
 		freed = root.getDelayFreeNodes()
 		if not getattr(root, "delay_available", False):
-			field("Freed", "(queue not located)", sub)
+			field("Free", "(queue not located)", sub)
 		else:
 			claimed = getattr(root, "delay_count_expected", 0)
 			note = ("  ** queue count %d **" % claimed) if claimed and claimed != len(freed) else ""
-			field("Freed", "%d%s" % (len(freed), note), sub)
+			field("Free", "%d%s" % (len(freed), note), sub)
 	except Exception as e:
-		field("Freed", "[-] %s" % str(e), sub)
+		field("Free", "[-] %s" % str(e), sub)
 	try:
 		lac = root.getLookasideCount()
 		field("Reuse Pool", "%d (max %d)" % (lac, MnDphHeapRoot._LOOKASIDE_CAP) if lac is not None else "?", sub)
@@ -52389,9 +53645,9 @@ def _heapShowPageHeapChunks(mHeap, addr=None, extend=False, table=False, kind=No
 	"""Page-heap block view.
 
 	With an address: the chunk view for the block it resolves to. Without one: the page heap's
-	overview, then its blocks in the same tables as `heap -extend`.
+	overview, then its blocks in the same tables as `heap -chunks -extend`.
 
-	`table` prints the block tables (-pageheap always does; -chunks wants -extend first),
+	`table` prints the block tables (-pageheap and -chunks -p always do),
 	`extend` shows every population (Busy, Free, Reuse Pool), `select` shows only the named ones
 	(any of "busy" / "free" / "pool"), `kind` picks one ("full" / "light" / "freed" /
 	"lookaside"), `include_freed` adds the quarantine to the default busy table, and `usersize`
@@ -52418,7 +53674,7 @@ def _heapShowPageHeapChunks(mHeap, addr=None, extend=False, table=False, kind=No
 		return
 
 	# -- which populations to table ----------------------------------------------------------
-	# The same tables as `heap -extend` (see _phPrintBlockTables). Default is the busy blocks,
+	# The same tables as `heap -chunks -extend` (see _phPrintBlockTables). Default is the busy blocks,
 	# matching -find's busy-only default; -all adds the quarantine; -extend shows every
 	# population (Busy, Free, Reuse Pool); -busy / -free / -pool show only the ones named; -p
 	# picks exactly one. The overview's totals count all of them, so nothing is silently missing.
@@ -52461,7 +53717,7 @@ def _heapShowPageHeapChunks(mHeap, addr=None, extend=False, table=False, kind=No
 			light_states.add(False)
 		show_light = bool(light) and bool(light_states)
 	else:
-		# -extend: every population, as `heap -extend` shows them. Otherwise the busy blocks, plus
+		# -extend: every population, as `heap -chunks -extend` shows them. Otherwise the busy blocks, plus
 		# the quarantine with -all.
 		tables = [("Busy", busy_nodes, True)]
 		if include_freed or extend:
@@ -52540,7 +53796,7 @@ def _heapShowPageHeapChunks(mHeap, addr=None, extend=False, table=False, kind=No
 def _phIterBlocks(mHeap):
 	"""(label, chunk) for every page-heap block of *mHeap*, full busy then quarantined then light."""
 	for label, chunks in (("Full", mHeap.getFullBusyChunks()),
-	                      ("Freed", mHeap.getQuarantinedChunks()),
+	                      ("Free", mHeap.getQuarantinedChunks()),
 	                      ("Light", mHeap.getLightChunks())):
 		for a in sorted(chunks.keys()):
 			yield (label, chunks[a])
@@ -52585,7 +53841,7 @@ def _heapShowPageHeapValidate(mHeap, logfile=None, loghandle=None):
 		checked += 1
 		try:
 			findings = hdr.validate(chunk=chunk, root_address=root.address,
-			                        expect_busy=(label != "Freed"))
+			                        expect_busy=(label != "Free"))
 		except Exception as e:
 			findings = [(0x020, 12, "exception raised while verifying block", str(e))]
 		for bit, code, msg, detail in findings:
@@ -52782,8 +54038,10 @@ def _heapShowChunks(mHeap, parent=None, addr=None, data_mode="none", extend=Fals
 	# Page heaps have their own block classes and their own triage, so they get their own view
 	# rather than being forced through the NT parent/segment layout.
 	if mHeap.getHeapType() == HeapType.PAGE:
-		# -chunks keeps its own convention: the counts first, the table under -extend. The
-		# dedicated -pageheap subcommand tables by default and takes the filters.
+		# -chunks is the same view as `heap -extend`: the identity block and the counts. -chunks
+		# -extend is the whole picture: that, plus the creation stack, one table per population
+		# (Busy / Free / Reuse Pool) and the UCRs. -p <population> narrows to that one table
+		# instead. The dedicated -pageheap subcommand takes the filters.
 		# -p here may be an NT container name (the user is iterating every heap): say so once and
 		# show every population rather than erroring out on a name that cannot apply.
 		if addr is not None:
@@ -52796,8 +54054,16 @@ def _heapShowChunks(mHeap, parent=None, addr=None, data_mode="none", extend=Fals
 			_heapLog("    [i] -p %s is an NT container; a page heap has full / light / freed "
 			         "blocks instead." % parent, logfile, loghandle)
 			_pk = None
-		_heapShowPageHeapChunks(mHeap, extend=extend, table=extend,
-		                        include_freed=True, kind=_pk, logfile=logfile,
+		if _pk is None:
+			def _render():
+				_heapShowPageHeapSummary(mHeap, heapbase, view="chunks" if extend else "extended")
+				if not extend:
+					dbg.log("")
+					dbg.log("    (add -extend for the block tables, creation stack and UCRs)")
+			_heapTeeToLog(_render, logfile, loghandle,
+			              "## Heap %s (%s)" % (_ptrUpper(heapbase), _heapKindLabel(mHeap)))
+			return
+		_heapShowPageHeapChunks(mHeap, table=True, kind=_pk, logfile=logfile,
 		                        loghandle=loghandle)
 		return
 	if addr is None:
@@ -52865,11 +54131,23 @@ def _heapShowChunks(mHeap, parent=None, addr=None, data_mode="none", extend=Fals
 		dbg.log("")
 		return
 
-	chunk = mHeap.findChunk(addr)
-	if chunk is None:
-		dbg.log("    [-] Address %s not found in heap %s" % (
-			_ptrUpper(addr), _ptrUpper(heapbase)), highlight=True)
+	kind, found = _heapResolveAddress(mHeap, addr)
+	if kind == "structure":
+		_heapShowStructure(mHeap, found, addr, logfile=logfile, loghandle=loghandle)
 		return
+	if kind is None:
+		dbg.log("    [-] %s is not inside a chunk or a heap structure of heap %s" % (
+			_ptrUpper(addr), _ptrUpper(heapbase)), highlight=True)
+		# With -hp naming the wrong heap, say which one holds it.
+		try:
+			owner = mnproc.getPEB().findHeapForAddress(addr)
+		except Exception:
+			owner = None
+		if owner is not None and owner.heapbase != heapbase:
+			dbg.log("        It belongs to heap %s; run '%s heap -a %s'" % (
+				_ptrUpper(owner.heapbase), getAliasName(), _ptrUpper(addr)))
+		return
+	chunk = found
 	_heapShowChunkView(mHeap, chunk, addr=addr, data_mode=data_mode, find=find,
 	                   neighbour_count=radius if neighbour else 1,
 	                   logfile=logfile, loghandle=loghandle)
@@ -53181,19 +54459,117 @@ def _heapShowLayout(mHeap, showdata=False, expand=False, filterafter="", minstri
 		pass
 
 
-def _heapHasChunkAt(base, addr):
-	"""True when heap *base* has a chunk covering *addr*, busy or free. For a page heap that means
-	one of its own full blocks, through its user pages or its _DPH_HEAP_BLOCK record (light blocks
-	are chunks of its standard heap, which answers for them)."""
+def _heapResolveAddress(mHeap, addr):
+	"""What *addr* is in NT heap *mHeap*: ("structure", MnHeapStructure), ("chunk", MnChunk), or
+	(None, None).
+
+	A structure proper answers first: it names the address better than a chunk whose span covers
+	it (a VA block's _HEAP_VIRTUAL_ALLOC_ENTRY lies inside the VA chunk's span). Then the chunk.
+	Then a container -- a segment, a heap-internal chunk, the LFH reservation -- when no chunk
+	covers the address."""
+	structure = None
+	finder = getattr(mHeap, "findStructure", None)
+	if finder is not None:
+		try:
+			structure = finder(addr)
+		except Exception as e:
+			mndbg.dbgp("_heapResolveAddress(%s): structure lookup: %s" % (
+				_ptrUpper(mHeap.heapbase), str(e)), errormode=False)
+	if structure is not None and structure.precise:
+		return ("structure", structure)
+	chunk = None
 	try:
-		mHeap = MnHeap(base)
+		chunk = mHeap.findChunk(addr)
+	except Exception as e:
+		mndbg.dbgp("_heapResolveAddress(%s): chunk lookup: %s" % (
+			_ptrUpper(mHeap.heapbase), str(e)), errormode=False)
+	if chunk is not None:
+		return ("chunk", chunk)
+	if structure is not None:
+		return ("structure", structure)
+	return (None, None)
+
+
+def _heapHoldsAddress(base, addr):
+	"""True when heap *base* has a chunk or a management structure at *addr*: for a page heap, one
+	of its full blocks (pages or record) or one of its own structures (light blocks belong to its
+	NormalHeap); for an NT heap, a chunk or an index structure (see _heapResolveAddress). Uses the
+	PEB's cached heap object, so the walks carry over to the view that follows."""
+	try:
+		mHeap = mnproc.getPEB().getHeapObject(base)
 		if mHeap.getHeapType() == HeapType.PAGE:
 			root = mHeap.getRoot()
-			return (root.findNodeForAddress(addr) or root.findNodeByRecord(addr)) is not None
-		return mHeap.findChunk(addr) is not None
+			return (root.findNodeForAddress(addr) or root.findNodeByRecord(addr)
+			        or mHeap.findStructure(addr)) is not None
+		return _heapResolveAddress(mHeap, addr)[0] is not None
 	except Exception as e:
-		mndbg.dbgp("_heapHasChunkAt(%s): %s" % (_ptrUpper(base), str(e)), errormode=False)
+		mndbg.dbgp("_heapHoldsAddress(%s): %s" % (_ptrUpper(base), str(e)), errormode=False)
 		return False
+
+
+def _heapShowStructure(mHeap, structure, addr, page_heap=None, logfile=None, loghandle=None):
+	"""The -a view for an address in a heap management structure: the structure, its fields, and
+	what it lies inside. page_heap: the page heap whose NormalHeap *mHeap* is, when reached
+	through it."""
+	heapbase = mHeap.heapbase
+	s = structure
+	idx = s.elementAt(addr)
+	if idx is not None:
+		base, size, kind = s.start + idx * s.elem_size, s.elem_size, "%s[%d]" % (s.elem_name, idx)
+	else:
+		base, size, kind = s.start, s.size, s.kind
+	query = "   [query: %s]" % _ptrUpper(addr) if addr != base else ""
+	dbg.log("[+] Heap structure @ %s (heap %s)%s" % (_ptrUpper(base), _ptrUpper(heapbase), query))
+	if logfile and loghandle:
+		logfile.write("## Heap structure @ %s (heap %s)%s" % (
+			_ptrUpper(base), _ptrUpper(heapbase), query), loghandle)
+		logfile.write("", loghandle)
+
+	lines = ["    [ Structure Details ]"]
+
+	def row(label, text):
+		lines.append("      %-19s: %s" % (label, text))
+	row("Structure", kind if idx is None else "%s (%s)" % (kind, s.kind))
+	row("What", s.label)
+	row("Base", _ptrUpper(base))
+	row("Size", _sizeText(size))
+	row("Offset", "+0x%x" % (addr - base))
+	if idx is not None:
+		row("Array", "%s - %s (%d elements)" % (_ptrUpper(s.start), _ptrUpper(s.end),
+		                                        s.size // s.elem_size))
+	for label, text in s.fields(addr):
+		row(label, text)
+
+	lines += ["", "    " + "-" * 60, "", "    [ Parent Details ]"]
+	row("Heap", _ptrUpper(heapbase) + (" [Default]" if heapbase == getDefaultProcessHeap() else "")
+	    + (" (NormalHeap of page heap %s)" % _ptrUpper(page_heap) if page_heap else ""))
+	row("Heap Type", _heapKindLabel(mHeap))
+	# Parent rows, broadest first, as "start - end [name]": the index structures containing the
+	# address, and the chunk holding it.
+	inside = []
+	try:
+		for o in mHeap.getStructureIndex().containing(addr):
+			if o is not s:
+				inside.append((o.size, "%s - %s [%s]" % (_ptrUpper(o.start), _ptrUpper(o.end), o.name)))
+	except Exception as e:
+		mndbg.dbgp("_heapShowStructure: containers: %s" % str(e), errormode=False)
+	try:
+		chunk = mHeap.findChunk(addr)
+	except Exception:
+		chunk = None
+	if chunk is not None:
+		cstart, cend = chunk.getSpan()
+		name = "VA block" if getattr(chunk, "parent", None) == ChunkParent.VADBLOCK else "chunk"
+		inside.append((cend - cstart, "%s - %s [%s]" % (_ptrUpper(cstart), _ptrUpper(cend), name)))
+	for _size, text in sorted(inside, key=lambda t: -t[0]):
+		row("Parent", text)
+	row("See", clickHeapView(heapbase, s.view))
+
+	for line in lines:
+		dbg.log(line)
+	if logfile and loghandle:
+		_chunkViewToMarkdown([stripTags(l) for l in lines], logfile, loghandle)
+	dbg.log("")
 
 
 def procHeap(args):
@@ -53216,38 +54592,49 @@ def procHeap(args):
 			allheaps = dbg.getHeapsAddress()
 		except Exception:
 			allheaps = []
-	dbg.log("PEB : %s" % _ptrUpper(mnproc.getPEB().address))
-	# GFlags is process-wide, so it belongs here with the PEB rather than repeated per heap.
-	try:
-		_peb = mnproc.getPEB()
-		_gflag = _peb.getNtGlobalFlag()
-		# Only append the [names] list when at least one flag bit is set.
-		if _gflag:
-			dbg.log("GFlags: 0x%x [%s]" % (_gflag, _peb.getActiveFlagNames(_gflag)))
+
+	# ---- -hp heap scoping (applies to ALL subcommands) ----
+	# -hp takes 'default', '*' (all heaps), or an -a style address expression (hex, register,
+	# 'heap', [deref], arithmetic, module!symbol) for a heap base or any address inside a heap,
+	# resolved to its base. It is resolved before the heap list, which narrows to that heap; its
+	# messages print after the list.
+	heapbase = 0
+	hp_wildcard = False
+	hp_error = None
+	hp_note = None
+	if "hp" in args and type(args["hp"]).__name__.lower() != "bool":
+		hp_raw = args["hp"].strip()
+		if hp_raw == "*":
+			hp_wildcard = True
+		elif hp_raw.lower() == "default":
+			heapbase = getDefaultProcessHeap()
 		else:
-			dbg.log("GFlags: 0x%x" % _gflag)
-	except Exception:
-		dbg.log("GFlags: ?")
-	dbg.log("")
-	dbg.log("Heaps:")
-	dbg.log("------")
-	display_rows = _heapDisplayRows(allheaps)
-	if len(allheaps) > 0:
-		for base, nested, listed in display_rows:
-			line, hl = _heapListLine(base, nested=nested, listed=listed)
-			dbg.log(line, highlight=hl)
-	else:
-		dbg.log(" ** No heaps found")
-	dbg.log("")
-
-	if len(allheaps) == 0:
-		dbg.log("No heaps found", highlight=1)
-		return
-
-	# ---- clearcache (carried-over modifier; only the persistent vtableCache is cross-call) ----
-	if "clearcache" in args:
-		dbg.forgetKnowledge("vtableCache")
-		dbg.log("[+] vtableCache cleared.")
+			candidate, addyok = getAddyArg(hp_raw)
+			if not addyok:
+				hp_error = ("%s is an invalid address (expected a heap base, an address within a heap "
+				            "or an expression for one, 'default', or '*')" % args["hp"])
+			else:
+				# A non-literal expression is shown with its value.
+				literal = isAddress(hp_raw.replace("0x", "", 1).replace("0X", "", 1))
+				shown = args["hp"] if literal else "%s (%s)" % (args["hp"], _ptrUpper(candidate))
+				if candidate in allheaps:
+					heapbase = candidate
+					if not literal:
+						hp_note = "[+] %s is heap %s" % (args["hp"], _ptrUpper(heapbase))
+				else:
+					# Not a base: the heap whose range holds it.
+					_oh = mnproc.getPEB().findHeapForAddress(candidate) if allheaps else None
+					owner = _oh.heapbase if _oh is not None and _oh.heapbase in allheaps else None
+					if owner is None:
+						hp_error = "%s is not a heap base and is not within any heap's range" % shown
+					else:
+						heapbase = owner
+						hp_note = "[+] %s resolved to heap %s" % (shown, _ptrUpper(heapbase))
+		if hp_error is None and not hp_wildcard and heapbase not in allheaps:
+			hp_error = "%s is not a valid heap base address" % _ptrUpper(heapbase)
+	elif "hp" in args:
+		hp_error = "Please specify a value for -hp (heap base, address within a heap, 'default', or '*')"
+	hp_explicit = ("hp" in args and not hp_wildcard)
 
 	# ---- subcommand detection + alias normalization ----
 	# Canonical subcommands. -all is handled specially (top-level vs modifier).
@@ -53284,6 +54671,75 @@ def procHeap(args):
 		if na in SUBCMDS and na not in present:
 			present.append(na)
 
+	# ---- -a <addr>: parsed before the heap list, which narrows to the heap that owns it ----
+	# Bare -a implies -chunks. With -chunks and no -hp, only the heaps holding a chunk or a
+	# management structure at the address are listed and walked. Other subcommands take -a as a
+	# per-view filter and keep the full list.
+	addr = None
+	a_error = None
+	a_owners = None
+	if "a" in args:
+		if type(args["a"]).__name__.lower() == "bool":
+			a_error = "Please specify a valid chunk address/register with -a"
+		else:
+			addr, addyok = getAddyArg(args["a"])
+			if not addyok:
+				addr = None
+				a_error = "%s is an invalid address" % args["a"]
+	display_rows = _heapDisplayRows(allheaps)
+	if addr is not None and not hp_explicit and hp_error is None and present in ([], ["chunks"]):
+		a_owners = [b for b, _nested, _listed in display_rows if _listed and _heapHoldsAddress(b, addr)]
+
+	dbg.log("PEB : %s" % _ptrUpper(mnproc.getPEB().address))
+	# GFlags is process-wide, so it belongs here with the PEB rather than repeated per heap.
+	try:
+		_peb = mnproc.getPEB()
+		_gflag = _peb.getNtGlobalFlag()
+		# Only append the [names] list when at least one flag bit is set.
+		if _gflag:
+			dbg.log("GFlags: 0x%x [%s]" % (_gflag, _peb.getActiveFlagNames(_gflag)))
+		else:
+			dbg.log("GFlags: 0x%x" % _gflag)
+	except Exception:
+		dbg.log("GFlags: ?")
+	dbg.log("")
+	dbg.log("Heaps:")
+	dbg.log("------")
+	# A resolved target heap lists only itself: -hp names one (a page heap brings the heap serving
+	# its light path along); -a resolves the heap(s) owning the address.
+	list_rows = display_rows
+	if hp_explicit and hp_error is None:
+		list_rows = _heapFocusRows(display_rows, [heapbase], with_child=True) or display_rows
+	elif a_owners:
+		list_rows = _heapFocusRows(display_rows, a_owners) or display_rows
+	if len(allheaps) > 0:
+		for base, nested, listed in list_rows:
+			line, hl = _heapListLine(base, nested=nested, listed=listed)
+			dbg.log(line, highlight=hl)
+		if len(list_rows) < len(display_rows):
+			dbg.log("    (%d of %d heaps shown; run '%s heap' to list all)" % (
+				len(list_rows), len(display_rows), getAliasName()))
+		for line in _heapPageHeapListProblems():
+			dbg.log(line, highlight=1)
+	else:
+		dbg.log(" ** No heaps found")
+	dbg.log("")
+
+	if len(allheaps) == 0:
+		dbg.log("No heaps found", highlight=1)
+		return
+
+	if hp_error is not None:
+		dbg.log(hp_error, highlight=1)
+		return
+	if hp_note is not None:
+		dbg.log(hp_note)
+
+	# ---- clearcache (carried-over modifier; only the persistent vtableCache is cross-call) ----
+	if "clearcache" in args:
+		dbg.forgetKnowledge("vtableCache")
+		dbg.log("[+] vtableCache cleared.")
+
 	# Unknown subcommand-shaped token (a flag that is neither a known subcommand,
 	# an alias, nor a modifier) -> non-fatal warning with a closest-match hint. The flag is
 	# discarded and the command keeps running, so a stray/unsupported flag (e.g. -cpb carried
@@ -53315,40 +54771,6 @@ def procHeap(args):
 		return
 
 	subcmd = present[0] if present else None
-
-	# ---- -hp heap scoping (applies to ALL subcommands) ----
-	# -hp accepts: a heap base, the keyword 'default', a wildcard '*' (ALL heaps), or ANY
-	# address within a heap (inside a chunk / segment / VA block / LFH bucket / header) --
-	# which is resolved to that heap's base. hp_wildcard is handled where heap_to_query is built.
-	heapbase = 0
-	hp_wildcard = False
-	if "hp" in args and type(args["hp"]).__name__.lower() != "bool":
-		hp_raw = args["hp"].strip()
-		if hp_raw == "*":
-			hp_wildcard = True
-		else:
-			hbase = hp_raw.replace("0x", "").replace("0X", "")
-			if hbase.lower() == "default":
-				heapbase = getDefaultProcessHeap()
-			elif isAddress(hbase):
-				candidate = hexStrToInt(hbase)
-				if candidate in allheaps:
-					heapbase = candidate
-				else:
-					# Not a base -> treat as an address inside some heap and resolve to its base.
-					_oh = mnproc.getPEB().findHeapForAddress(candidate)
-					owner = _oh.heapbase if _oh is not None and _oh.heapbase in allheaps else None
-					if owner is None:
-						dbg.log("%s is not a heap base and is not within any heap's range" % args["hp"], highlight=1)
-						return
-					heapbase = owner
-					dbg.log("[+] %s resolved to heap %s" % (args["hp"], _ptrUpper(heapbase)))
-			else:
-				dbg.log("%s is an invalid address (expected a heap base, an address within a heap, 'default', or '*')" % args["hp"], highlight=1)
-				return
-	elif "hp" in args:
-		dbg.log("Please specify a value for -hp (heap base, address within a heap, 'default', or '*')", highlight=1)
-		return
 
 	# ---- toggles ----
 	# When -extend is the whole-heap dump trigger (no subcommand), it is NOT a per-subcommand
@@ -53427,14 +54849,10 @@ def procHeap(args):
 			return
 
 	# ---- -a <addr> : per-subcommand filter; bare -a (no subcommand) ==> -chunks -a ----
-	addr = None
+	# (parsed before the heap list; only its errors are reported here)
 	if "a" in args:
-		if type(args["a"]).__name__.lower() == "bool":
-			dbg.log("Please specify a valid chunk address/register with -a", highlight=1)
-			return
-		addr, addyok = getAddyArg(args["a"])
-		if not addyok:
-			dbg.log("%s is an invalid address" % args["a"], highlight=1)
+		if a_error is not None:
+			dbg.log(a_error, highlight=1)
 			return
 		if subcmd is None and not want_all_dump:
 			subcmd = "chunks"
@@ -53517,18 +54935,12 @@ def procHeap(args):
 			        % (find_pattern.strip(), finder.int_val))
 
 	# ---- build heap_to_query (absent -hp or -hp *, every subcommand runs across all heaps) ----
-	# hp_explicit: the user named ONE heap. That changes what a dead end means -- there is no
-	# other heap in the run to carry the answer -- so the page-heap branches redirect to the
-	# NormalHeap instead of only pointing at it.
-	hp_explicit = ("hp" in args and not hp_wildcard)
+	# hp_explicit: -hp named one heap, so the page-heap branches redirect to the NormalHeap instead
+	# of pointing at it.
 	display_order = [b for b, _nested, _listed in display_rows if _listed]
 	heap_to_query = []
-	if "hp" in args and not hp_wildcard:
-		if heapbase in allheaps:
-			heap_to_query = [heapbase]
-		else:
-			dbg.log("%s is not a valid heap base address" % _ptrUpper(heapbase), highlight=1)
-			return
+	if hp_explicit:
+		heap_to_query = [heapbase]
 	else:
 		# No -hp, or -hp * -> all heaps.
 		# Same order as the list above, so the detail sections read top to bottom with it.
@@ -53544,17 +54956,13 @@ def procHeap(args):
 			        "gflags /p /enable <image> /full", highlight=1)
 			return
 
-	# ---- -a <addr> without -hp: only the heap that holds a chunk there ----
-	# Every heap used to report on the address, so one hit came buried in "not found" lines from
-	# all the others. Ask each heap whether a chunk -- busy or free, NT or page-heap -- covers the
-	# address, and show only those.
+	# ---- -a <addr> without -hp: only the heaps holding a chunk or a structure there ----
 	if addr is not None and subcmd == "chunks" and not hp_explicit:
-		owners = [b for b in heap_to_query if _heapHasChunkAt(b, addr)]
-		if not owners:
-			dbg.log("[-] %s is not inside any heap chunk, busy or free" % _ptrUpper(addr),
+		if not a_owners:
+			dbg.log("[-] %s is not inside any heap chunk (busy or free) or heap structure" % _ptrUpper(addr),
 			        highlight=1)
 			return
-		heap_to_query = owners
+		heap_to_query = a_owners
 
 	# ---- no subcommand + no -a + no -stat -> detailed per-heap summary, then return ----
 	# !mona heap        -> the per-heap summary (heapsummary.md).
@@ -53617,7 +55025,11 @@ def procHeap(args):
 		progress = _HeapProgress("heap", total=len(heap_to_query))
 
 	for heapbase in heap_to_query:
-		mHeap = MnHeap(heapbase)
+		if subcmd == "chunks" and addr is not None:
+			# The cached object -a was resolved against: its walk and structure index carry over.
+			mHeap = mnproc.getPEB().getHeapObject(heapbase)
+		else:
+			mHeap = MnHeap(heapbase)
 		# "Heap N" is the heap's position in the list above, so the two line up.
 		heapidx = display_order.index(heapbase) if heapbase in display_order else 0
 		heapname = clickHeapWinDBG(heapbase, "nt", "Heap %d" % heapidx)
@@ -55886,9 +57298,9 @@ def procDumpObj(args):
 					        "UserPtr %s, UserSize 0x%02x, %s" % (
 						_ptrUpper(node.address), _ptrUpper(heapaddy), _ptrUpper(addy), size,
 						_chunkStateText(chunkobj)))
-					if node.isQuarantined:
-						dbg.log("    Its pages are no-access while quarantined, so the user data "
-						        "reads as unreadable")
+					if node.isFreed:
+						dbg.log("    Its pages are no-access while %s, so the user data reads as "
+						        "unreadable" % ("in the reuse pool" if node.isEvicted else "quarantined"))
 					if size > 0x200:
 						dbg.log("    I'll only dump 0x200 bytes from the object, for performance reasons")
 						size = 0x200
@@ -58140,7 +59552,13 @@ Optional arguments:
              -p {freelist|vablock|lfh|segment}   one container type
              -extend               all chunks, address-ordered, grouped by parent container
                                    (Segment / LFH SubSegment / VABlock); -p narrows to one
-             -a <addr>             locate chunk + parent context (no [ Data ] / [ Content ])
+             -a <addr>             locate chunk + parent context (no [ Data ] / [ Content ]);
+                                   on an NT heap management structure (_HEAP, _HEAP_SEGMENT,
+                                   UCR, VA block header, BlocksIndex/ListHints, _LFH_HEAP,
+                                   bucket, LSI, zone, subsegment, UserBlocks header) or a page
+                                   heap's own (handle page, _DPH_HEAP_ROOT and what it embeds,
+                                   node pool, unused / reservation / free range node, free
+                                   range, reservation), that structure, its fields and its parents
              -a <addr> -extend     + [ Data ] (console capped at 0x200) + [ Content ]
              -a <addr> -all        + full [ Data ] (remove the 0x200 cap) + [ Content ]
              -a <addr> -find <pat> every offset of <pat> in this chunk's data (-type as below)
@@ -58182,8 +59600,10 @@ Optional arguments:
 Common modifiers:
     -hp <val>   : restrict any of the above to one heap. <val> may be a heap base, ANY address
                   inside the heap (chunk/segment/VABlock/LFH bucket/header -> resolved to its
-                  base), 'default' (default process heap), or '*' (ALL heaps). Absent -hp, the
-                  subcommand runs across ALL heaps.
+                  base), 'default' (default process heap), or '*' (ALL heaps). A base or an
+                  address can be an expression, as for -a: a register (esi, @rcx), 'heap',
+                  [deref], arithmetic, module!symbol (e.g. -hp [heap+0x10b4]-0x10b4).
+                  Absent -hp, the subcommand runs across ALL heaps.
     -s <size>   : size in BYTES (decimal or 0x-hex); append 'b' for granularity units (e.g. -s 0x5b =
                   5 units = 0x28 bytes). -size is the long form.
     -i <index>  : select a -listhints bin by its ListHints index (alternative to -s by UserSize)
@@ -58204,8 +59624,13 @@ Common modifiers:
     -clearcache : clear the vtable cache
 
 Page heaps:
-    A page heap is listed as its own heap, tagged [Page Heap] with its root and NormalHeap. Its
-    blocks come from -pageheap (or -chunks); -freelist/-listhints/-lfh/-vablocks/-segments/-ucr
+    A page heap is listed as its own heap, tagged [Page Heap] with its root and NormalHeap.
+      !mona heap                  its handle and chunk counts
+      !mona heap -extend          + flags, _DPH_HEAP_ROOT, mode, guard side, standard heap
+      !mona heap -chunks          the same as -extend
+      !mona heap -chunks -extend  + creation stack, Busy / Free / Reuse Pool block tables, UCRs
+                                  (-chunks -p {full|light|freed|lookaside}: one population's table)
+    Its blocks come from -pageheap (or -chunks); -freelist/-listhints/-lfh/-vablocks/-segments/-ucr
     belong to its NormalHeap, which is listed as a heap in its own right -- with -hp <pageheap>
     those redirect there automatically. Enable it with: gflags /p /enable <image> /full
     A freed block stays no-access (so a use-after-free faults) until the heap's quarantine evicts
